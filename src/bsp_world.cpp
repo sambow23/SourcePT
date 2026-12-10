@@ -253,11 +253,15 @@ std::string lower(std::string s) {
 }
 
 // A material's texture file. Source drops an extension the VMT spells out
-// ("$basetexture" "models/props_mvm/sack_flat.vtf").
+// ("$basetexture" "models/props_mvm/sack_flat.vtf"), whichever it is: Portal 2's fractured glass names its
+// tint "models\props_destruction\glass_192x128_B_frosted_002b.vmt" and is drawn with the .vtf of that name.
 std::string vtfPath(const std::string &name) {
   std::string path = lower(name);
-  if (path.size() > 4 && path.compare(path.size() - 4, 4, ".vtf") == 0)
-    path.resize(path.size() - 4);
+  for (const char *extension : {".vtf", ".vmt", ".tga"})
+    if (path.size() > 4 && path.compare(path.size() - 4, 4, extension) == 0) {
+      path.resize(path.size() - 4);
+      break;
+    }
   return "materials/" + path + ".vtf";
 
 }

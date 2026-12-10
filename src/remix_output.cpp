@@ -6913,6 +6913,16 @@ void onDraw(const Draw &d) {
         fclose(f);
       }
   }
+#ifdef PROXY_GAME_PORTAL2
+  // Portal 2 tells the player's own model by its materials and where it
+  // stands (Instance::playerModel: reflection-only near the eye). An rtx.conf
+  // left by an RTX Remix install of the game lists Chell's textures and the
+  // portal gun's as player model textures, the view model's among them (it
+  // shares the world model's): those draws went, the gun in the hands too.
+  if (portal2::enabled())
+    categories &= ~uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
+                            REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL);
+#endif
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY |
                     REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_MODEL)) {
     // l4d2-rtx's player body for first-person shadows. The runtime has no
