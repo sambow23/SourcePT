@@ -9,6 +9,7 @@
 #include <remix/remix_c.h>
 #include <remix/remix_native_ext.h>
 #include <remix/remix_usd_ext.h>
+#include <remix/remix_bake_ext.h>
 
 #include "client/encoder.h"
 #include "client/transport.h"
@@ -175,10 +176,31 @@ uint64_t imageBytes(remixapi_Format format, uint32_t w, uint32_t h) {
   }
 }
 
+// Input the game's window gave while the lock was held: InjectInputEXT runs
+// in the window procedure, which the client also enters while it waits for
+// the host holding the lock (waitFor dispatches sent messages: Alt+Tab's
+// focus changes). The lock is not re-entrant; waiting for it there hung the
+// game. Such input is kept here and sent by the next call that holds it.
+SRWLOCK g_pendingLock = SRWLOCK_INIT;
+std::vector<proto::ArgsInput> g_pendingInput;
+
+void flushPendingInput() {
+  std::vector<proto::ArgsInput> pending;
+  AcquireSRWLockExclusive(&g_pendingLock);
+  pending.swap(g_pendingInput);
+  ReleaseSRWLockExclusive(&g_pendingLock);
+  for (const auto &input : pending) {
+    Encoder &e = begin(Op::InjectInput, sizeof(proto::ArgsInput));
+    e.setArgs(input);
+    post(e);
+  }
+}
+
 #define GUARD()                                                                                                \
   Lock guard;                                                                                                  \
   if (!ready())                                                                                                \
-  return REMIXAPI_ERROR_CODE_NOT_INITIALIZED
+    return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;                                                                \
+  flushPendingInput()
 
 // GUARD() for an optional runtime export (proto::RuntimeExport).
 #define GUARD_EXPORT(bit)                                                                                      \
@@ -436,12 +458,19 @@ static remixapi_ErrorCode REMIXAPI_CALL destroyTexture(remixapi_TextureHandle ha
 }
 
 REMIXAPI remixapi_UIState REMIXAPI_CALL remixapi_GetUIState(void) {
-  Lock guard;
-  if (!ready())
-    return REMIXAPI_UI_STATE_NONE;
+  // Asked from the game's window procedure: never waits for the lock (see
+  // g_pendingInput). The answer is one atomic in the shared header, whose
+  // mapping lives as long as the transport, so it is read without the lock
+  // when another call holds it.
+  const bool locked = TryAcquireSRWLockExclusive(&state().lock);
+  remixapi_UIState ui = REMIXAPI_UI_STATE_NONE;
   // The state after the last frame the host executed (proto::Header): no
   // round trip, which would wait for the queued frames.
-  return static_cast<remixapi_UIState>(state().transport.header()->uiState.load(std::memory_order_acquire));
+  if (ready())
+    ui = static_cast<remixapi_UIState>(state().transport.header()->uiState.load(std::memory_order_acquire));
+  if (locked)
+    ReleaseSRWLockExclusive(&state().lock);
+  return ui;
 }
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SetUIState(remixapi_UIState ui) {
@@ -778,6 +807,90 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_UpdateUITextureRegionEXT(remi
                     pixels, rowPitch, 4);
 }
 
+// The bake scene (remix_bake_ext.h), flattened for the host (proto::ArgsBakeScene):
+// its versions nest, each a prefix of the next. Synchronous, so the caller
+// sees whether the runtime took it (and tries again when it did not).
+REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_SetBakeSceneEXT(const remixapi_BakeSceneInfoEXT *info) {
+  if (!info || !info->version || info->version > REMIXAPI_BAKE_SCENE_RECEIVERS_VERSION_EXT)
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GUARD();
+  proto::BakeSceneHeader h{};
+  h.version = info->version;
+  h.state = info->state;
+  h.sceneId = info->sceneId;
+  h.revision = info->revision;
+  h.sceneScale = info->sceneScale;
+  h.instanceCount = info->instances ? info->instanceCount : 0;
+  h.lightCount = info->lights ? info->lightCount : 0;
+  std::vector<uint64_t> lights(h.lightCount);
+  for (uint32_t i = 0; i < h.lightCount; ++i)
+    lights[i] = toId(info->lights[i]);
+  std::vector<proto::BakeChart> charts;
+  std::vector<float> texcoords;
+  std::vector<proto::BakeStyled> styled;
+  const float *positions = nullptr;
+  const uint64_t *receivers = nullptr;
+  if (info->version >= REMIXAPI_BAKE_SCENE_BOUNDS_VERSION_EXT) {
+    const auto *b = reinterpret_cast<const remixapi_BakeSceneBoundsInfoEXT *>(info);
+    std::memcpy(h.minimum, b->minimum, sizeof(h.minimum));
+    std::memcpy(h.maximum, b->maximum, sizeof(h.maximum));
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_SURFACES_VERSION_EXT) {
+    const auto *s = reinterpret_cast<const remixapi_BakeSceneSurfacesInfoEXT *>(info);
+    h.chartRevision = s->chartRevision;
+    const uint32_t count = s->charts ? s->chartCount : 0;
+    charts.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto &c = s->charts[i];
+      charts[i] = {c.instance, c.surfaceIndex, c.instanceIndex, c.firstIndex, c.indexCount, c.width, c.height};
+      if (!c.texcoords)
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      texcoords.insert(texcoords.end(), c.texcoords, c.texcoords + size_t(c.indexCount) * 2);
+    }
+    h.chartCount = count;
+    h.texcoordFloats = uint32_t(texcoords.size());
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_REFLECTIONS_VERSION_EXT) {
+    const auto *r = reinterpret_cast<const remixapi_BakeSceneReflectionsInfoEXT *>(info);
+    h.reflectionRevision = r->reflectionRevision;
+    h.positionCount = r->positions ? r->positionCount : 0;
+    positions = r->positions;
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_STYLED_LIGHTS_VERSION_EXT) {
+    const auto *l = reinterpret_cast<const remixapi_BakeSceneStyledLightsInfoEXT *>(info);
+    const uint32_t count = l->styledLights ? l->styledLightCount : 0;
+    styled.resize(count);
+    for (uint32_t i = 0; i < count; ++i)
+      styled[i] = {toId(l->styledLights[i].authoredLight), toId(l->styledLights[i].runtimeLight),
+                   l->styledLights[i].style, 0};
+    h.styledCount = count;
+  }
+  if (info->version >= REMIXAPI_BAKE_SCENE_RECEIVERS_VERSION_EXT) {
+    const auto *v = reinterpret_cast<const remixapi_BakeSceneReceiversInfoEXT *>(info);
+    h.receiverCount = v->receivers ? v->receiverCount : 0;
+    receivers = v->receivers;
+  }
+  Encoder &e = begin(Op::SetBakeScene, sizeof(proto::ArgsBakeScene));
+  proto::ArgsBakeScene a{};
+  a.header = e.bytes(&h, sizeof(h), 8);
+  if (h.instanceCount)
+    a.instances = e.bytes(info->instances, size_t(h.instanceCount) * 8, 8);
+  if (h.lightCount)
+    a.lights = e.bytes(lights.data(), lights.size() * 8, 8);
+  if (!charts.empty())
+    a.charts = e.bytes(charts.data(), charts.size() * sizeof(charts[0]), 8);
+  if (!texcoords.empty())
+    a.texcoords = e.bytes(texcoords.data(), texcoords.size() * sizeof(float), 8);
+  if (h.positionCount)
+    a.positions = e.bytes(positions, size_t(h.positionCount) * 3 * sizeof(float), 8);
+  if (!styled.empty())
+    a.styled = e.bytes(styled.data(), styled.size() * sizeof(styled[0]), 8);
+  if (h.receiverCount)
+    a.receivers = e.bytes(receivers, size_t(h.receiverCount) * 8, 8);
+  e.setArgs(a);
+  return call(e);
+}
+
 // Scene instances. Handles are client ids (like Create*): AddSceneInstancesEXT
 // returns SUCCESS once queued and the host maps the ids to the runtime's
 // handles. A batch the runtime refuses adds nothing (the host logs it, its ids
@@ -1007,9 +1120,25 @@ remixapi_SetVisibilityPartitionEXT(const remixapi_VisibilityPartitionEXT *partit
 // 5 focus (down: gained). Coordinates are client pixels.
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_bridge_InjectInputEXT(uint32_t type, uint32_t code, uint32_t down,
                                                                          int32_t x, int32_t y, float wheel) {
-  GUARD();
+  const proto::ArgsInput input{type, code, down, 0, x, y, wheel, 0};
+  // Called from the window procedure: never waits for the lock (see
+  // g_pendingInput). Held, by this thread waiting for the host or by
+  // another, the input goes with the next call.
+  if (!TryAcquireSRWLockExclusive(&state().lock)) {
+    AcquireSRWLockExclusive(&g_pendingLock);
+    if (g_pendingInput.size() < 4096)
+      g_pendingInput.push_back(input);
+    ReleaseSRWLockExclusive(&g_pendingLock);
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+  struct Unlock {
+    ~Unlock() { ReleaseSRWLockExclusive(&state().lock); }
+  } unlock;
+  if (!ready())
+    return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+  flushPendingInput();
   Encoder &e = begin(Op::InjectInput, sizeof(proto::ArgsInput));
-  e.setArgs(proto::ArgsInput{type, code, down, 0, x, y, wheel, 0});
+  e.setArgs(input);
   return post(e);
 }
 
