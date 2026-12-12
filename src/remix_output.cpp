@@ -156,6 +156,7 @@ struct Stats {
   // Winding of the meshes built with vertex normals under D3DCULL_CCW: their
   // first triangle's e1 x e2 along / against its vertex normals (since launch).
   std::atomic<uint32_t> windingAlong{0}, windingAgainst{0};
+  std::atomic<uint32_t> outlineHulls{0}; // inside-out black model shells made camera-only
 } g_stats;
 
 // CPU time accounting (microseconds), reset with the statistics.
@@ -291,8 +292,172 @@ struct CachedMesh {
   uint64_t lastFrame = 0;
   uint32_t bones = 0; // skinned: bone matrices the mesh indexes (0 = rigid)
   uint64_t geometry = 0; // dxvk::geometryHash of the draw that built it
+  bool insideOut = false; // g_builtInsideOut when it was built
+  remixapi_MeshHandle hull = nullptr; // g_builtHull when it was built
 };
 std::unordered_map<uint64_t, CachedMesh> g_meshes;
+// buildMesh's last mesh is a shell seen from its inside: the faces D3D shows
+// (D3DCULL_CCW) look toward the mesh's middle, as a room's walls do, or the
+// inverted hull a cel-shaded model draws its outline with (render thread).
+// From the triangles' own winding: sum of (centre - mesh centre) . (e1 x e2),
+// which is negative for a surface seen from outside (faceNormalSign), over
+// twice its area times its extent.
+bool g_builtInsideOut = false;
+// Whether buildMesh's last call read the mesh in full: a refresh of vertices
+// alone measures nothing, and leaves g_builtInsideOut another mesh's (a face
+// refreshed after a decal's mesh was built lost its outline's mark, and its
+// outline hull shadowed it again until the decals were cleared).
+bool g_builtInFull = false;
+constexpr float kInsideOutFlux = 0.01f;
+// OPENREMIX_PROXY_OUTLINE_HULLS=0: outline hulls stay surfaces like any other.
+bool outlineHullsEnabled() {
+  static const bool on = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_OUTLINE_HULLS", v, sizeof(v)) && v[0] == '0');
+  }();
+  return on;
+}
+// A model that keeps its outline hull in the mesh it outlines (one material:
+// Stylized Teto): buildMesh takes the hull's triangles out of the mesh, and
+// hands a cached build (not a refresh) a mesh of them for a camera-only
+// instance (see Instance::cameraOnly); other builds draw the model without
+// its outline. A hull's triangles are of one colour, each on a single point
+// of the texture (its black patch); the part of the mesh they make up, by
+// their vertices' positions, is inside out (as g_builtInsideOut) and lies
+// around a textured part that is not, of its size: the one it outlines. A
+// model coloured from a palette has such triangles seen from outside, and a
+// black bowl behind an iris or a mouth's inside are inside out around nothing
+// (taken for hulls, the eyes showed what is behind them).
+remixapi_MeshHandle g_builtHull = nullptr;
+std::atomic<uint32_t> g_hullsSplit{0}, g_hullTriangles{0};
+constexpr uint32_t kHullMinTriangles = 32;
+constexpr float kHullFlux = 0.003f, kHullTexel = 1e-3f, kHullFit = 0.15f;
+
+// The parts some of a mesh's triangles make up (`first`: each one's first
+// index in `indices`), vertices at one position being one vertex.
+struct ShellPart {
+  double centre[3] = {0, 0, 0}, low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+  double flux = 0, area = 0; // as g_builtInsideOut's
+  uint32_t triangles = 0;
+  bool hull = false;
+  double extent() const { return std::max({high[0] - low[0], high[1] - low[1], high[2] - low[2]}); }
+};
+template <typename Vertices>
+std::vector<ShellPart> shellParts(const Vertices &vertices, const std::vector<uint32_t> &indices,
+                                  const std::vector<uint32_t> &first, std::vector<uint32_t> &partOf) {
+  struct Key {
+    uint32_t bits[3];
+    bool operator==(const Key &o) const { return !std::memcmp(bits, o.bits, sizeof(bits)); }
+  };
+  struct KeyHash {
+    size_t operator()(const Key &k) const { return size_t(fnv(k.bits, sizeof(k.bits), 0x68756c6cull)); }
+  };
+  std::unordered_map<Key, uint32_t, KeyHash> welded;
+  welded.reserve(first.size() * 2);
+  std::vector<uint32_t> parent, corner(first.size() * 3);
+  const auto find = [&](uint32_t v) {
+    while (parent[v] != v)
+      v = parent[v] = parent[parent[v]];
+    return v;
+  };
+  for (size_t t = 0; t < first.size(); ++t)
+    for (int k = 0; k < 3; ++k) {
+      Key key;
+      std::memcpy(key.bits, vertices[indices[first[t] + k]].position, sizeof(key.bits));
+      const auto [it, added] = welded.try_emplace(key, uint32_t(parent.size()));
+      if (added)
+        parent.push_back(it->second);
+      corner[t * 3 + k] = it->second;
+    }
+  for (size_t t = 0; t < first.size(); ++t)
+    for (int k = 1; k < 3; ++k)
+      parent[find(corner[t * 3 + k])] = find(corner[t * 3]);
+  std::unordered_map<uint32_t, uint32_t> number;
+  std::vector<ShellPart> parts;
+  partOf.resize(first.size());
+  for (size_t t = 0; t < first.size(); ++t) {
+    const auto [it, added] = number.try_emplace(find(corner[t * 3]), uint32_t(parts.size()));
+    if (added)
+      parts.emplace_back();
+    partOf[t] = it->second;
+    ShellPart &p = parts[it->second];
+    ++p.triangles;
+    for (int k = 0; k < 3; ++k)
+      for (int j = 0; j < 3; ++j) {
+        const double x = vertices[indices[first[t] + k]].position[j];
+        p.centre[j] += x;
+        p.low[j] = std::min(p.low[j], x);
+        p.high[j] = std::max(p.high[j], x);
+      }
+  }
+  for (ShellPart &p : parts)
+    for (double &c : p.centre)
+      c /= 3.0 * p.triangles;
+  for (size_t t = 0; t < first.size(); ++t) {
+    ShellPart &p = parts[partOf[t]];
+    const float *a = vertices[indices[first[t]]].position, *b = vertices[indices[first[t] + 1]].position,
+                *c = vertices[indices[first[t] + 2]].position;
+    const double e1[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]},
+                 e2[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+    const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    for (int j = 0; j < 3; ++j)
+      p.flux += ((double(a[j]) + b[j] + c[j]) / 3 - p.centre[j]) * n[j];
+    p.area += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+  }
+  return parts;
+}
+
+// The triangles of `indices` that are an outline hull, moved out into `hull`.
+template <typename Vertices>
+void splitOutlineHulls(const Vertices &vertices, std::vector<uint32_t> &indices, std::vector<uint32_t> &hull) {
+  if (indices.size() / 3 < kHullMinTriangles * 2)
+    return;
+  std::vector<uint32_t> flat, textured; // triangles on one point of the texture, and the others
+  for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+    const float *a = vertices[indices[i]].texcoord, *b = vertices[indices[i + 1]].texcoord,
+                *c = vertices[indices[i + 2]].texcoord;
+    const bool point = std::abs(b[0] - a[0]) < kHullTexel && std::abs(b[1] - a[1]) < kHullTexel &&
+                       std::abs(c[0] - a[0]) < kHullTexel && std::abs(c[1] - a[1]) < kHullTexel;
+    (point ? flat : textured).push_back(uint32_t(i));
+  }
+  if (flat.size() < kHullMinTriangles || textured.size() < kHullMinTriangles)
+    return;
+  std::vector<uint32_t> flatPart, texturedPart;
+  std::vector<ShellPart> shells = shellParts(vertices, indices, flat, flatPart);
+  bool any = false;
+  for (const ShellPart &p : shells)
+    any |= p.triangles >= kHullMinTriangles && p.flux > 0;
+  if (!any)
+    return;
+  const std::vector<ShellPart> bodies = shellParts(vertices, indices, textured, texturedPart);
+  any = false;
+  for (ShellPart &h : shells) {
+    const double size = h.extent();
+    if (h.triangles < kHullMinTriangles || !(h.area > 0 && size > 0) || h.flux <= kHullFlux * h.area * size)
+      continue;
+    for (const ShellPart &b : bodies) {
+      bool fits = b.flux < 0;
+      for (int j = 0; j < 3 && fits; ++j)
+        fits = std::abs(h.low[j] - b.low[j]) <= kHullFit * size && std::abs(h.high[j] - b.high[j]) <= kHullFit * size;
+      if (fits) {
+        h.hull = any = true;
+        break;
+      }
+    }
+  }
+  if (!any)
+    return;
+  std::vector<uint8_t> out(indices.size() / 3, 0);
+  for (size_t t = 0; t < flat.size(); ++t)
+    out[flat[t] / 3] = shells[flatPart[t]].hull;
+  std::vector<uint32_t> kept;
+  kept.reserve(indices.size());
+  for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+    auto &to = out[i / 3] ? hull : kept;
+    to.insert(to.end(), indices.begin() + i, indices.begin() + i + 3);
+  }
+  indices = std::move(kept);
+}
 // Flexed meshes (faces, see flexScale): one runtime mesh per draw whose
 // vertices are refreshed in place when the flex deltas change
 // (remixapi_MeshInfoDeformEXT), so the face stays the same mesh and
@@ -321,6 +486,7 @@ struct FlexMesh {
   uint32_t bones = 0;
   uint64_t geometry = 0;
   uint64_t builtFrame = ~0ull; // the frame its vertices were last refreshed (diagnostics)
+  bool insideOut = false; // g_builtInsideOut when it was last built
 };
 std::unordered_map<uint64_t, FlexMesh> g_flexMeshes;
 // Diagnostics: deforming instances submitted with a mesh refreshed this frame, and with an older one.
@@ -2040,6 +2206,7 @@ struct Instance {
   bool persistent;          // mesh from static buffers (cached across frames)
   bool singleSided = false; // D3D culls its back faces (opaque models, blended draws by choice): not seen by any ray
   bool cameraCullBack = false; // D3D culls its back faces: hidden from the camera only
+  bool cameraOnly = false; // an outline hull: no shadow, light or bounce ray meets it
   std::vector<remixapi_Transform> bones; // skinned instances
   float transform[3][4];
   uint64_t view;
@@ -3038,6 +3205,7 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
                               const float *eyeProjection = nullptr, bool refresh = false,
                               float eyeScale = 1, RefreshTopology *topology = nullptr) {
   Timer timer(g_usBuild, &g_totalUs[1]);
+  g_builtInFull = false;
   const BuildKind kind = std::exchange(g_buildKind, kBuildCached);
   Timer kindTimer(g_usBuildKind[kind]);
   g_buildCalls[kind].fetch_add(1, std::memory_order_relaxed);
@@ -3450,6 +3618,45 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     else if (along < 0)
       ++g_stats.windingAgainst;
   }
+  g_builtInsideOut = false;
+  g_builtInFull = true;
+  if (d.cullMode == D3DCULL_CCW && indices.size() >= 12) {
+    double centre[3] = {0, 0, 0}, low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+    for (const auto index : indices)
+      for (int j = 0; j < 3; ++j) {
+        const double p = vertices[index].position[j];
+        centre[j] += p;
+        low[j] = std::min(low[j], p);
+        high[j] = std::max(high[j], p);
+      }
+    for (double &c : centre)
+      c /= double(indices.size());
+    double flux = 0, area = 0;
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+      const float *a = vertices[indices[i]].position, *b = vertices[indices[i + 1]].position,
+                  *c = vertices[indices[i + 2]].position;
+      const double e1[3] = {double(b[0]) - a[0], double(b[1]) - a[1], double(b[2]) - a[2]},
+                   e2[3] = {double(c[0]) - a[0], double(c[1]) - a[1], double(c[2]) - a[2]};
+      const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+      for (int j = 0; j < 3; ++j)
+        flux += ((double(a[j]) + b[j] + c[j]) / 3 - centre[j]) * n[j];
+      area += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    }
+    const double extent = std::max({high[0] - low[0], high[1] - low[1], high[2] - low[2]});
+    g_builtInsideOut = std::isfinite(flux) && area > 0 && extent > 0 && flux > kInsideOutFlux * area * extent;
+  }
+  // An outline hull inside the mesh (g_builtHull). Not of a mesh that is
+  // lifted or coloured (decals, effects), nor where the hulls stay surfaces.
+  std::vector<uint32_t> hullIndices;
+  g_builtHull = nullptr;
+  if (d.cullMode == D3DCULL_CCW && !g_builtInsideOut && (bonesPerVertex || kind == kBuildFlex) && normalOffset == 0 && !vertexColors &&
+      !eyeProjection && outlineHullsEnabled()) {
+    splitOutlineHulls(vertices, indices, hullIndices);
+    if (!hullIndices.empty()) {
+      ++g_hullsSplit;
+      g_hullTriangles += uint32_t(hullIndices.size() / 3);
+    }
+  }
   if (normalOffset != 0) {
     // Vertex normal where present, else the summed face normals.
     bool anyFace = false;
@@ -3587,6 +3794,14 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
     return nullptr;
   }
   ++g_stats.created;
+  if (!hullIndices.empty() && !refresh && !topology && kind == kBuildCached) {
+    surface.indices_values = hullIndices.data();
+    surface.indices_count = hullIndices.size();
+    info.hash = fnv(&info.hash, sizeof(info.hash), 0x6f75746c696e65ull) | 1;
+    info.pNext = nullptr;
+    if (g_api.CreateMesh(&info, &g_builtHull) != REMIXAPI_ERROR_CODE_SUCCESS)
+      g_builtHull = nullptr;
+  }
   if (topology) {
     *topology = {};
     if (simple)
@@ -7751,7 +7966,8 @@ void onDraw(const Draw &d) {
   remixapi_MeshHandle mesh = nullptr;
   uint32_t boneCount = 0;
   uint64_t geometry = 0;
-  bool faceNormals = false, meshBuilt = false;
+  bool faceNormals = false, meshBuilt = false, insideOut = false;
+  remixapi_MeshHandle hullMesh = nullptr;
   uint64_t meshBuiltFrame = ~0ull;
   if (flexTracked) {
     FlexMesh &f = g_flexMeshes[flexHash];
@@ -7765,6 +7981,8 @@ void onDraw(const Draw &d) {
         f.content = flexContent;
         f.bones = boneCount;
         f.builtFrame = g_frame;
+        if (g_builtInFull)
+          f.insideOut = g_builtInsideOut;
         if (!f.geometry)
           f.geometry = timedGeometryHash(d);
         ++g_stats.flexRefreshed;
@@ -7780,6 +7998,7 @@ void onDraw(const Draw &d) {
     boneCount = f.bones;
     meshBuiltFrame = f.builtFrame;
     geometry = f.geometry;
+    insideOut = f.insideOut;
   } else if (transientDraw) {
     // Dynamic buffers are rewritten every frame: build, draw once, destroy.
     // (Decals on the world, on displacements and on models all come this
@@ -7806,6 +8025,8 @@ void onDraw(const Draw &d) {
     mesh = it->second.handle;
     boneCount = it->second.bones;
     geometry = it->second.geometry;
+    insideOut = it->second.insideOut;
+    hullMesh = it->second.hull;
     it->second.lastFrame = g_frame;
     ++g_stats.cacheHits;
   } else {
@@ -7817,7 +8038,9 @@ void onDraw(const Draw &d) {
     }
     meshBuilt = true;
     geometry = timedGeometryHash(d);
-    g_meshes[hash] = {mesh, g_frame, boneCount, geometry};
+    insideOut = g_builtInsideOut;
+    hullMesh = g_builtHull;
+    g_meshes[hash] = {mesh, g_frame, boneCount, geometry, insideOut, hullMesh};
     {
       std::lock_guard<std::mutex> lock(g_transientSampleLock);
       const char *name = engine_materials::currentName();
@@ -8136,6 +8359,28 @@ void onDraw(const Draw &d) {
     return GetEnvironmentVariableA("OPENREMIX_PROXY_CULL_BACKFACES_MODELS", v, sizeof(v)) && v[0] == '1';
   }();
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
+  // A cel-shaded model's outline: a black copy of each part, turned inside
+  // out and drawn a little larger, of which D3D shows the far side around the
+  // part's silhouette. Its near side, culled, faces the part it wraps: every
+  // shadow and bounce ray leaving the model met it, and the model was black
+  // ([ZZZ] Caesar King's "toon" meshes). Only the camera sees it
+  // (remixapi_InstanceInfoCameraOnlyEXT); OPENREMIX_PROXY_OUTLINE_HULLS=0
+  // leaves it a surface like any other. A hull is black, or its material is
+  // called an outline (Stylized Miku's, in the colours of what it outlines);
+  // a mouth's inside or a room's is inside out too, and stays a surface.
+  if (outlineHullsEnabled() && insideOut && inst.singleSided && !d.blend && bound.known &&
+      nameStarts(bound.shader, "vertexlitgeneric")) {
+    std::string base = engine_materials::currentTextureName("$basetexture");
+    std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    const float luminance = base.empty() ? -1 : bsp::textureLuminance(base);
+    std::string material = engine_materials::currentName();
+    std::transform(material.begin(), material.end(), material.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const size_t leaf = material.find_last_of("/\\");
+    inst.cameraOnly = (luminance >= 0 && luminance < 0.02f) ||
+                      material.find("outline", leaf == std::string::npos ? 0 : leaf) != std::string::npos;
+    g_stats.outlineHulls += inst.cameraOnly;
+  }
   inst.categories = categories;
   inst.replacementHash = geometry ? geometry ^ keyTextureHash : 0;
   inst.alternateHash = geometry && legacyKeyHash && legacyKeyHash != keyTextureHash ? geometry ^ legacyKeyHash : 0;
@@ -8411,6 +8656,15 @@ void onDraw(const Draw &d) {
     }
 #endif
   g_instances.push_back(inst);
+  // The mesh's outline hull (g_builtHull): the same draw, for the camera only.
+  if (hullMesh && !inst.rasterOnly) {
+    Instance outline = inst;
+    outline.mesh = hullMesh;
+    outline.cameraOnly = true;
+    outline.replacementHash = outline.alternateHash = 0;
+    g_instances.push_back(outline);
+    ++g_stats.outlineHulls;
+  }
   // Eyes (Source's Eyes shader; not EyeRefract): the draw above is the eyeball
   // with its sclera texture, sampler 0. The iris and pupil are a second
   // texture (sampler 1) the pixel shader lays over it by its alpha, at
@@ -9776,6 +10030,12 @@ void onPresent() {
         backdrop.role = REMIXAPI_INSTANCE_BACKDROP_GEOMETRY_EXT;
         info.pNext = &backdrop;
       }
+      remixapi_InstanceInfoCameraOnlyEXT cameraOnly = {};
+      if (inst.cameraOnly) {
+        cameraOnly.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_CAMERA_ONLY_EXT;
+        cameraOnly.pNext = info.pNext;
+        info.pNext = &cameraOnly;
+      }
       remixapi_InstanceInfoCameraCullingEXT cameraCulling = {};
       if (inst.cameraCullBack) {
         cameraCulling.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_CAMERA_CULLING_EXT;
@@ -10547,6 +10807,8 @@ void onPresent() {
   for (auto it = g_meshes.begin(); it != g_meshes.end();) {
     if (g_frame - it->second.lastFrame > meshAge) {
       g_api.DestroyMesh(it->second.handle);
+      if (it->second.hull)
+        g_api.DestroyMesh(it->second.hull);
       ++g_stats.evicted;
       it = g_meshes.erase(it);
     } else {
@@ -12522,6 +12784,10 @@ void dumpStatistics(FILE *out) {
 #endif
             g_stats.energyLit.exchange(0) / f, g_stats.energyTriangles.exchange(0) / f,
             g_stats.energyMeshes.exchange(0) / f);
+  if (const double hulls = g_stats.outlineHulls.exchange(0) / f; hulls > 0 || g_hullsSplit.load())
+    fprintf(out, "   outline hulls (inside-out black model shells) seen by the camera only (OPENREMIX_PROXY_OUTLINE_HULLS): "
+                 "%.1f per frame | taken out of the mesh they outline since the last dump: %u meshes, %u triangles\n",
+            hulls, g_hullsSplit.exchange(0), g_hullTriangles.exchange(0));
   if (const double culled = g_stats.cameraCulledModels.exchange(0) / f; culled > 0)
     fprintf(out, "   engine-drawn models with back faces hidden from the camera "
                  "(OPENREMIX_PROXY_CULL_BACKFACES_MODELS): %.1f per frame\n", culled);
