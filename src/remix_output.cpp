@@ -104,7 +104,7 @@ float g_modulationSample[4] = {}; // the last tinted draw's modulation colour (g
 
 struct Stats {
   std::atomic<uint32_t> draws{0}, accepted{0}, offTarget{0}, noPosition{0}, noData{0}, skinned{0}, badPrim{0},
-      badRange{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
+      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
   std::atomic<uint32_t> setLightKept[4] = {};
   // Unlit and self-illuminated draws (engine_materials): by kind, and why some stayed lit.
   std::atomic<uint32_t> luaLitDraws{0}; // unlit Lua meshes lit as surfaces (onDraw)
@@ -7010,7 +7010,18 @@ void onDraw(const Draw &d) {
 #else
     const bool refract = refractSprite && d.textureTargets;
 #endif
-    if (hostpass::wants(d) && (!perspective || custom || refract) && hostpass::recordDraw(d, projection))
+    // Not a stencil-tested composite onto the frame: a host pass has no
+    // stencil, and the path below knows the group the draw is limited to
+    // (StencilGroup). halo.lua's blurred image, laid outside the entities'
+    // silhouettes (NOTEQUAL) once per pass, was replayed over the whole
+    // screen, and what it blurred was a copy of the path-traced frame rather
+    // than the halo's colour on black: the frame added to itself, the
+    // entities included, while the player looked at a prop. It is the
+    // runtime's halo, as without host passes.
+    const bool stencilComposite = d.mainTarget && !d.target && d.stencil && d.stencilFunc != D3DCMP_ALWAYS && !custom;
+    g_stats.hostStencilComposites += stencilComposite && hostpass::wants(d);
+    if (hostpass::wants(d) && !stencilComposite && (!perspective || custom || refract) &&
+        hostpass::recordDraw(d, projection))
       return;
     // A screenspace_general material's own shaders on scene geometry (an
     // addon's water: Flood the world draws a flat grid its vertex shader
@@ -12766,6 +12777,9 @@ void dumpStatistics(FILE *out) {
     g_rebound.clear();
   }
   }
+  if (const double composites = g_stats.hostStencilComposites.exchange(0) / f; composites > 0)
+    fprintf(out, "   stencil-tested composites onto the frame kept from the host passes (halos): %.2f per frame\n",
+            composites);
   fprintf(out, "   halos per frame: %.2f groups, %.2f source instances | stencil masks: %.2f groups, %.2f sources, "
                "%.2f overlays, %.2f UI draws, %.2f cut instances\n",
           g_stats.haloGroups.exchange(0) / f, g_stats.haloSources.exchange(0) / f, g_stats.maskGroups.exchange(0) / f,
