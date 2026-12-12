@@ -104,7 +104,7 @@ float g_modulationSample[4] = {}; // the last tinted draw's modulation colour (g
 
 struct Stats {
   std::atomic<uint32_t> draws{0}, accepted{0}, offTarget{0}, noPosition{0}, noData{0}, skinned{0}, badPrim{0},
-      badRange{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
+      badRange{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
   std::atomic<uint32_t> setLightKept[4] = {};
   // Unlit and self-illuminated draws (engine_materials): by kind, and why some stayed lit.
   std::atomic<uint32_t> luaLitDraws{0}; // unlit Lua meshes lit as surfaces (onDraw)
@@ -846,13 +846,22 @@ void noteReplacementKey(uint64_t key, char kind = 'M') {
 // textures by XXH64 (rtx.useObsoleteHashOnTextureUpload), the hash its
 // mat_<hash> keys use too (materialFor's replacement): its mesh keys hold that
 // hash, and none of them matched with XXH3.
-uint64_t meshKeyTextureHash(const void *texture) {
-#if defined(PROXY_GAME_HL2RTX)
+//
+// In the other games that is the draw's alternate key (Instance's
+// alternateHash, remixapi_InstanceReplacementKeysEXT): Garry's Mod runs mods
+// captured either way, the compatibility mod's own (its rtx.conf set the
+// option) and Half-Life 2 RTX's, mounted by RTXLauncher.
+uint64_t legacyTextureHash(const void *texture) {
   if (!texture)
     return 0;
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_textures.find(texture);
   return it == g_textures.end() ? 0 : it->second->legacyHash;
+}
+
+uint64_t meshKeyTextureHash(const void *texture) {
+#if defined(PROXY_GAME_HL2RTX)
+  return legacyTextureHash(texture);
 #else
   return textureHash(texture);
 #endif
@@ -1269,6 +1278,14 @@ remixapi_MaterialHandle clampedMaterialFor(const void *texture, bool nearest = f
     remixapi_MaterialInfoPbrEXT diffuse = {};
     diffuse.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_PBR_EXT;
     opaque.pNext = &diffuse;
+    // A mod's material for the texture (mat_<hash>, by the key ensureMaterial
+    // names) replaces this one as well: Half-Life 2 RTX's trash and stain
+    // overlays, which the engine samples clamped.
+    remixapi_MaterialInfoReplacementHashEXT replacement = {};
+    replacement.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_REPLACEMENT_HASH_EXT;
+    replacement.materialHash = t.legacyHash;
+    if (t.legacyHash)
+      diffuse.pNext = &replacement;
     remixapi_MaterialInfo info = {};
     info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
     info.pNext = &opaque;
@@ -2009,6 +2026,14 @@ struct Instance {
   remixapi_InstanceInfoBlendEXT blend;
   uint32_t categories;
   uint64_t replacementHash; // dxvk-remix mesh replacement key (0: none)
+  // The key with the texture's other hash (legacyTextureHash; 0: none), tried
+  // when no mod has the first.
+  uint64_t alternateHash = 0;
+  // remixapi_InstanceInfoEmissiveColorEXT: the material's $remixemissivecolor
+  // (linear; all zero: none).
+  float emissiveColor[3] = {};
+  // remixapi_InstanceInfoTransmittanceColorEXT: its $remixtransmittancecolor.
+  float transmittanceColor[3] = {};
   // remixapi_InstanceInfoTexcoordTransformEXT (g_drawTexcoord): scale, offset.
   float texcoord[4] = {1, 1, 0, 0};
   bool texcoordSet = false;
@@ -2459,8 +2484,34 @@ const ff::Converted *g_ffDraw = nullptr;
 
 // The draw's bones as cModel's rows, and how many it can index: a shader
 // draw's registers (kMaxBones), a fixed-function draw's world matrices.
+#ifdef PROXY_GAME_GMOD
+// Garry's Mod, a model mounted from Half-Life 2 RTX (RTX Launcher's
+// Hl2RtxSoftwareVtx): that game's Remix mod skins its replacements by the
+// model's own bone numbers, where a Garry's Mod strip has a palette of its
+// own (up to the registers' 53 of them). Such a model's strips therefore load,
+// before their palette, every bone of the model in order, into matrix 1 each,
+// after loading the first three times as a mark; onLoadBoneMatrix reads that
+// off the shader API's LoadBoneMatrix calls (render thread). The draws that
+// follow are then skinned by the model's bones (g_modelBones), their vertices'
+// palette indices renumbered (g_paletteBone).
+constexpr uint32_t kMaxModelBones = 256;
+constexpr int kModelBoneMatrix = 1, kModelBoneMark = 3;
+float g_modelBones[kMaxModelBones * 12];
+uint32_t g_modelBoneCount = 0;         // of the run being read, or read last
+uint32_t g_paletteBone[kMaxBones] = {}; // palette index -> model bone
+bool g_modelBonesActive = false;       // for the draws until the next run
+enum class BoneRun { kPalette, kModelBones, kModelPalette } g_boneRun = BoneRun::kPalette;
+float g_lastBoneLoaded[12];
+int g_boneLoadsAlike = 0; // consecutive equal loads of kModelBoneMatrix
+bool g_drawnSinceBoneLoad = false;
+const float *boneRows(const Draw &d) {
+  return g_ffDraw ? g_ffDraw->bones : g_modelBonesActive ? g_modelBones : d.vsConstants + kRegModel * 4;
+}
+uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : g_modelBonesActive ? g_modelBoneCount : kMaxBones; }
+#else
 const float *boneRows(const Draw &d) { return g_ffDraw ? g_ffDraw->bones : d.vsConstants + kRegModel * 4; }
 uint32_t boneLimit() { return g_ffDraw ? g_ffDraw->boneRows : kMaxBones; }
+#endif
 // Fixed-function draws (fixed_function.h): what they were, what was made of
 // them, per statistics interval.
 struct FixedFunctionStats {
@@ -3338,7 +3389,12 @@ remixapi_MeshHandle buildMesh(const Draw &d, uint64_t hash, uint32_t bonesPerVer
       for (uint32_t k = 0; k < bonesPerVertex; ++k)
         w[k] = sum > 0 ? w[k] / sum : (k == 0 ? 1.0f : 0.0f);
       for (uint32_t k = 0; k < bonesPerVertex; ++k) {
+#ifdef PROXY_GAME_GMOD
+        // A palette index, as a bone of the model (onLoadBoneMatrix).
+        const uint32_t bone = !bi ? 0 : g_modelBonesActive ? g_paletteBone[std::min<uint32_t>(bi[k], kMaxBones - 1)] : bi[k];
+#else
         const uint32_t bone = bi ? bi[k] : 0;
+#endif
         weights[size_t(v) * bonesPerVertex + k] = w[k];
         bones[size_t(v) * bonesPerVertex + k] = bone;
         maxBone = std::max(maxBone, bone);
@@ -6512,6 +6568,9 @@ void onFixedFunctionDraw(const Draw &d) {
 }
 
 void onDraw(const Draw &d) {
+#ifdef PROXY_GAME_GMOD
+  g_drawnSinceBoneLoad = true; // the next bone load starts a strip (onLoadBoneMatrix)
+#endif
   if (d.fixedFunction && !d.fixedFunctionConverted)
     return onFixedFunctionDraw(d);
   // Paint drawn additively: a lit surface material with $decal, $translucent
@@ -6843,10 +6902,11 @@ void onDraw(const Draw &d) {
   // rtx.conf texture categories, by the base texture's dxvk hash.
   const uint64_t baseTextureHash = textureHash(d.texture0);
   const uint64_t keyTextureHash = meshKeyTextureHash(d.texture0);
+  const uint64_t legacyKeyHash = legacyTextureHash(d.texture0);
   categories |= categories::lookup(baseTextureHash);
-  // (Half-Life 2 RTX's rtx.conf may list the XXH64 hash: see meshKeyTextureHash.)
-  if (keyTextureHash != baseTextureHash)
-    categories |= categories::lookup(keyTextureHash);
+  // (An rtx.conf may list the XXH64 hash: see legacyTextureHash.)
+  if (legacyKeyHash && legacyKeyHash != baseTextureHash)
+    categories |= categories::lookup(legacyKeyHash);
   if (categories & (REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE | REMIXAPI_INSTANCE_CATEGORY_BIT_HIDDEN)) {
     ++g_stats.ignored;
     return;
@@ -8078,8 +8138,31 @@ void onDraw(const Draw &d) {
   inst.cameraCullBack = cullModels && !d.blend && !inst.singleSided && d.cullMode == D3DCULL_CCW;
   inst.categories = categories;
   inst.replacementHash = geometry ? geometry ^ keyTextureHash : 0;
+  inst.alternateHash = geometry && legacyKeyHash && legacyKeyHash != keyTextureHash ? geometry ^ legacyKeyHash : 0;
   inst.persistent = !transientDraw;
   noteReplacementKey(inst.replacementHash);
+  noteReplacementKey(inst.alternateHash, 'A');
+  // $remixemissivecolor: the colour a mod's replacement of this draw emits
+  // in place of its own, for a material whose game chooses it at run time (a
+  // proxy writes it: Garry's Mod's PlayerWeaponColor on the physics gun).
+  // Not a shader's parameter: a material names it to ask for this. As the
+  // engine's colours, gamma: only its ratios count, the brightness is the
+  // replacement's.
+  // $remixtransmittancecolor: likewise the colour of the replacement's glass.
+  auto replacementColor = [](const char *name, float out[3]) {
+    float color[3];
+    if (!engine_materials::currentVector(name, color))
+      return false;
+    const float peak = std::max({color[0], color[1], color[2]});
+    if (!(peak > 0))
+      return false;
+    for (int c = 0; c < 3; ++c)
+      out[c] = std::pow(std::max(color[c], 0.0f) / peak, 2.2f);
+    return true;
+  };
+  const bool emissiveColored = replacementColor("$remixemissivecolor", inst.emissiveColor);
+  const bool glassColored = replacementColor("$remixtransmittancecolor", inst.transmittanceColor);
+  g_stats.emissiveColored += emissiveColored || glassColored;
   inst.texture0 = d.texture0;
   if (boneCount > 1) {
     // Bone matrices map the bind pose straight to world space.
@@ -8092,6 +8175,11 @@ void onDraw(const Draw &d) {
     // left the rest at identity: those vertices streaked to the origin.
     if (g_ffDraw)
       sent = std::max(sent, g_ffDraw->boneRows);
+#endif
+#ifdef PROXY_GAME_GMOD
+    // Likewise all of a mounted Half-Life 2 RTX model's (onLoadBoneMatrix).
+    if (g_modelBonesActive)
+      sent = std::max(sent, g_modelBoneCount);
 #endif
     inst.bones.resize(sent);
     std::memcpy(inst.bones.data(), boneRows(d), sent * sizeof(remixapi_Transform));
@@ -8106,6 +8194,9 @@ void onDraw(const Draw &d) {
       std::memcpy(inst.transform, d.vsConstants + kRegModel * 4, sizeof(inst.transform));
     g_stats.rigidModels += boneCount == 1;
   }
+#ifdef PROXY_GAME_GMOD
+  g_stats.modelBoneDraws += boneCount && g_modelBonesActive;
+#endif
   inst.view = instanceView;
   inst.offTarget = !d.mainTarget;
   inst.primitives = d.primCount;
@@ -8386,6 +8477,48 @@ void onDraw(const Draw &d) {
     view.ambientUp.push_back({d.vsConstants[kRegAmbientUp * 4], d.vsConstants[kRegAmbientUp * 4 + 1],
                               d.vsConstants[kRegAmbientUp * 4 + 2]});
   ++g_stats.accepted;
+}
+
+void onLoadBoneMatrix(int bone, const float *matrix) {
+#ifdef PROXY_GAME_GMOD
+  if (!matrix)
+    return;
+  if (g_drawnSinceBoneLoad) { // a strip's first load
+    g_drawnSinceBoneLoad = false;
+    g_modelBonesActive = false;
+    g_boneRun = BoneRun::kPalette;
+    g_boneLoadsAlike = 0;
+  }
+  if (g_boneRun == BoneRun::kModelBones) {
+    if (bone == kModelBoneMatrix && g_modelBoneCount < kMaxModelBones) {
+      std::memcpy(g_modelBones + size_t(g_modelBoneCount++) * 12, matrix, 12 * sizeof(float));
+      return;
+    }
+    g_boneRun = BoneRun::kModelPalette;
+    g_modelBonesActive = g_modelBoneCount > 0;
+    std::fill(std::begin(g_paletteBone), std::end(g_paletteBone), 0u);
+  }
+  if (g_boneRun == BoneRun::kModelPalette) {
+    // The palette's matrix is one of the model's bones, loaded again.
+    if (bone >= 0 && bone < int(kMaxBones))
+      for (uint32_t i = 0; i < g_modelBoneCount; ++i)
+        if (!std::memcmp(g_modelBones + size_t(i) * 12, matrix, 12 * sizeof(float))) {
+          g_paletteBone[bone] = i;
+          break;
+        }
+    return;
+  }
+  g_boneLoadsAlike = bone != kModelBoneMatrix                                                      ? 0
+                     : g_boneLoadsAlike && !std::memcmp(g_lastBoneLoaded, matrix, sizeof(g_lastBoneLoaded)) ? g_boneLoadsAlike + 1
+                                                                                                    : 1;
+  std::memcpy(g_lastBoneLoaded, matrix, sizeof(g_lastBoneLoaded));
+  if (g_boneLoadsAlike == kModelBoneMark) {
+    g_boneRun = BoneRun::kModelBones;
+    g_modelBoneCount = 0;
+  }
+#else
+  (void)bone, (void)matrix;
+#endif
 }
 
 void onSetLights(int count, const void *lights) {
@@ -9547,10 +9680,29 @@ void onPresent() {
       remixapi_InstanceInfoBlendEXT blend = inst.blend;
       blend.pNext = inst.material ? static_cast<void *>(&material)
                                   : (inst.bones.empty() ? tail : static_cast<void *>(&bones));
+      remixapi_InstanceInfoEmissiveColorEXT emissive = {};
+      emissive.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_EMISSIVE_COLOR_EXT;
+      emissive.color = {inst.emissiveColor[0], inst.emissiveColor[1], inst.emissiveColor[2]};
+      emissive.pNext = blend.pNext;
+      if (inst.emissiveColor[0] > 0 || inst.emissiveColor[1] > 0 || inst.emissiveColor[2] > 0)
+        blend.pNext = &emissive;
+      remixapi_InstanceInfoTransmittanceColorEXT glass = {};
+      glass.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_TRANSMITTANCE_COLOR_EXT;
+      glass.color = {inst.transmittanceColor[0], inst.transmittanceColor[1], inst.transmittanceColor[2]};
+      glass.pNext = blend.pNext;
+      if (inst.transmittanceColor[0] > 0 || inst.transmittanceColor[1] > 0 || inst.transmittanceColor[2] > 0)
+        blend.pNext = &glass;
       remixapi_InstanceInfoReplacementHashEXT replacement = {};
       replacement.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_REPLACEMENT_HASH_EXT;
       replacement.pNext = &blend;
       replacement.meshHash = inst.replacementHash;
+      remixapi_InstanceReplacementKeysEXT alternates = {};
+      alternates.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_REPLACEMENT_KEYS_EXT;
+      alternates.pNext = &blend;
+      alternates.count = 1;
+      alternates.keys = &inst.alternateHash;
+      if (inst.alternateHash)
+        replacement.pNext = &alternates;
       // World brushes (static buffers, identity transform, opaque) are static
       // instances: the runtime keeps them in its static acceleration structure
       // (with rtx.native.pathtrace.combinedTlas, set at startup, one traversal
@@ -11687,12 +11839,14 @@ void dumpStatistics(FILE *out) {
   fprintf(out,
           "== Remix per frame (%u frames, %zu cached meshes): draws %.1f accepted %.1f submitted %.1f | skipped: "
           "offTarget %.1f noPos %.1f noData %.1f skinned %.1f badPrim %.1f badRange %.1f | hits %.1f created %.1f "
-          "transient %.1f evicted %.1f | single-bone models drawn rigid %.1f\n",
+          "transient %.1f evicted %.1f | single-bone models drawn rigid %.1f, by a mounted model's own bone numbers "
+          "%.1f, with a colour for replacements ($remixemissivecolor, $remixtransmittancecolor) %.1f\n",
           frames, g_meshes.size(), g_stats.draws.exchange(0) / f, g_stats.accepted.exchange(0) / f,
           g_stats.submitted.exchange(0) / f, g_stats.offTarget.exchange(0) / f, g_stats.noPosition.exchange(0) / f,
           g_stats.noData.exchange(0) / f, g_stats.skinned.exchange(0) / f, g_stats.badPrim.exchange(0) / f,
           g_stats.badRange.exchange(0) / f, g_stats.cacheHits.exchange(0) / f, g_stats.created.exchange(0) / f,
-          g_stats.transient.exchange(0) / f, g_stats.evicted.exchange(0) / f, g_stats.rigidModels.exchange(0) / f);
+          g_stats.transient.exchange(0) / f, g_stats.evicted.exchange(0) / f, g_stats.rigidModels.exchange(0) / f,
+          g_stats.modelBoneDraws.exchange(0) / f, g_stats.emissiveColored.exchange(0) / f);
 #ifdef PROXY_GAME_L4D2
   l4d2::infected::dumpStatistics(out, g_infectedMaterials.size());
 #endif

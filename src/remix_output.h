@@ -194,6 +194,9 @@ void shutdown();
 // IShaderAPI::SetLights(int count, const LightDesc_t *lights): the lights the
 // game hands to models (including the map's directional sun).
 void onSetLights(int count, const void *lights);
+// IShaderDynamicAPI::LoadBoneMatrix (Garry's Mod): the bones a mounted
+// Half-Life 2 RTX model's strips load in the model's order.
+void onLoadBoneMatrix(int bone, const float *matrix);
 
 // IShaderAPI::SetPIXMarker text starting "openremix:" (l4d2-rtx signals sent
 // through IMatRenderContext::SetPIXMarker, so they stay ordered with the
