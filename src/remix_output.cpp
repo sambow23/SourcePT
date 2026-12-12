@@ -1,4 +1,5 @@
 #include "source_lights.h"
+#include "api_lights.h"
 #include "source_rendering.h"
 #include <remix/remix_reflection_ext.h>
 #include "styled_lights.h"
@@ -104,7 +105,7 @@ float g_modulationSample[4] = {}; // the last tinted draw's modulation colour (g
 
 struct Stats {
   std::atomic<uint32_t> draws{0}, accepted{0}, offTarget{0}, noPosition{0}, noData{0}, skinned{0}, badPrim{0},
-      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
+      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiLines{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
   std::atomic<uint32_t> setLightKept[4] = {};
   // Unlit and self-illuminated draws (engine_materials): by kind, and why some stayed lit.
   std::atomic<uint32_t> luaLitDraws{0}; // unlit Lua meshes lit as surfaces (onDraw)
@@ -2900,6 +2901,7 @@ void captureUi(const Draw &d) {
   }
   // Indices first (the declared vertex range may cover a whole buffer).
   std::vector<uint32_t> indices;
+  bool lines = false;
   auto index = [&](uint32_t i, uint32_t &out) {
     const uint64_t at = uint64_t(d.startIndex + i) * (d.indices.is32 ? 4 : 2);
     if (at + (d.indices.is32 ? 4 : 2) > d.indices.size)
@@ -2925,6 +2927,17 @@ void captureUi(const Draw &d) {
         std::swap(a, b);
       indices.insert(indices.end(), {a, b, c});
     }
+  } else if (d.type == D3DPT_LINELIST || d.type == D3DPT_LINESTRIP) {
+    // Lines (surface.DrawLine, DrawOutlinedRect's kin): their ends here, each
+    // a pixel-wide quad below.
+    const uint32_t step = d.type == D3DPT_LINELIST ? 2 : 1;
+    for (uint32_t i = 0; i < d.primCount; ++i) {
+      uint32_t a, b;
+      if (!index(i * step, a) || !index(i * step + 1, b))
+        return;
+      indices.insert(indices.end(), {a, b});
+    }
+    lines = true;
   } else {
     return;
   }
@@ -3039,6 +3052,38 @@ void captureUi(const Draw &d) {
       maskGroup = -1;
 #endif
     }
+  }
+  if (lines) {
+    // Each line as a quad a pixel wide: its ends moved half a pixel to either
+    // side, with the ends' own colours and texture coordinates.
+    std::vector<uint32_t> quads;
+    quads.reserve(indices.size() * 3);
+    for (size_t i = 0; i + 1 < indices.size(); i += 2) {
+      const remixapi_UIVertex a = g_uiVertices[base + indices[i] - low];
+      remixapi_UIVertex b = g_uiVertices[base + indices[i + 1] - low];
+      float nx = -(b.y - a.y), ny = b.x - a.x;
+      const float length = std::sqrt(nx * nx + ny * ny);
+      if (!std::isfinite(length))
+        continue;
+      if (length > 1e-4f)
+        nx *= .5f / length, ny *= .5f / length;
+      else
+        nx = .5f, ny = 0, b.y += 1; // a point: a pixel
+      const uint32_t first = uint32_t(g_uiVertices.size()) - base + low;
+      for (const remixapi_UIVertex &end : {a, b})
+        for (float side : {1.f, -1.f}) {
+          remixapi_UIVertex v = end;
+          v.x += nx * side, v.y += ny * side;
+          g_uiVertices.push_back(v);
+        }
+      quads.insert(quads.end(), {first, first + 1, first + 2, first + 1, first + 3, first + 2});
+    }
+    indices.swap(quads);
+    if (indices.empty()) {
+      g_uiVertices.resize(base);
+      return;
+    }
+    ++g_stats.uiLines;
   }
   remixapi_UIDrawCommand command = {};
   command.textureId = texture;
@@ -10588,7 +10633,10 @@ void onPresent() {
 #ifdef PROXY_GAME_L4D2
     l4d2::submitLights(g_api); // the survivors' flashlights (their own Remix lights)
 #endif
-    if (g_skyDome)
+    // A script's lights (api_lights). Its dome is the scene's: the captured
+    // sky's then stays out.
+    const bool scriptDome = api_lights::submit(g_api);
+    if (g_skyDome && !scriptDome)
       g_api.DrawLightInstance(g_skyDome); // the captured 2D skybox (setSkyFaces)
     // Styled lights capture a separate immutable fully-on definition. The retained
     // BSP snapshot supplies emissive materials independently of this list.
@@ -12805,6 +12853,7 @@ void dumpStatistics(FILE *out) {
   if (const double culled = g_stats.cameraCulledModels.exchange(0) / f; culled > 0)
     fprintf(out, "   engine-drawn models with back faces hidden from the camera "
                  "(OPENREMIX_PROXY_CULL_BACKFACES_MODELS): %.1f per frame\n", culled);
+  fprintf(out, "   UI line draws, as pixel-wide quads: %.1f per frame\n", g_stats.uiLines.exchange(0) / f);
   fprintf(out, "   UI draws %.1f (render-target sampling skipped %.1f, stencil-masked dropped %.1f); CPU texture copies %zu\n",
           g_stats.uiDraws.exchange(0) / f, g_stats.uiNoTexture.exchange(0) / f, g_stats.uiStencil.exchange(0) / f, [] {
             std::lock_guard<std::recursive_mutex> lock(g_textureLock);

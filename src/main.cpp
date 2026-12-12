@@ -7,6 +7,8 @@
 #include "diagnostic_workers.h"
 #include "d3d_hooks.h"
 #include "game.h"
+#include "api_lights.h"
+#include "gmod_lua.h"
 #include "engine_lights.h"
 #include "engine_materials.h"
 #include "engine_mirrors.h"
@@ -1047,6 +1049,10 @@ DWORD WINAPI statisticsThread(void *) {
       proxy::engine_shadows::dumpStatistics(f);
       proxy::engine_mirrors::dumpStatistics(f);
       proxy::light_editor::dumpStatistics(f);
+      proxy::api_lights::dumpStatistics(f);
+#ifdef PROXY_GAME_GMOD
+      proxy::gmod_lua::dumpStatistics(f);
+#endif
 #ifdef PROXY_X86_ENGINE
       proxy::x86::dumpEngineStatistics(f);
 #endif
