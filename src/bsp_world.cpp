@@ -45,6 +45,8 @@ namespace {
 // --- BSP (version 21, Left 4 Dead 2 lump order) -----------------------------
 // Portal 2's maps are L4D2's format (v21, sprp v9 placements of 72 bytes, the
 // same lump versions, HDR lighting only) with the standard lump_t order.
+// INFRA's are Portal 2's under the number 22 (every lump and game lump of its
+// maps has the v21 version and record size).
 enum Lump {
   kEntities = 0,
   kPlanes = 1,
@@ -178,8 +180,8 @@ public:
       return false;
     }
     std::memcpy(&version, data.data() + 4, 4);
-    if (version < 19 || version > 21) {
-      error = "BSP version not 19 to 21";
+    if (version < 19 || version > 22) {
+      error = "BSP version not 19 to 22";
       return false;
     }
     // lump_t is {fileofs, filelen, version, fourCC} up to v20 (GMod maps).

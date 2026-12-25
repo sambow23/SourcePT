@@ -107,6 +107,12 @@ variants = {
                               'src/portal2_portals.cpp'],
     'def': 'shaderapidx9_portal2.def',
   },
+  # INFRA: Portal 2's engine branch and engine side, without the portals.
+  'infra': {
+    'cpu': 'x86', 'what': 'INFRA', 'args': x86_args + ['-DPROXY_GAME_INFRA'],
+    'sources': x86_sources + ['src/x86_engine.cpp', 'src/x86_cull.cpp', 'src/engine_lights.cpp'],
+    'def': 'shaderapidx9_portal2.def',
+  },
   # Half-Life 2 RTX: no engine side yet (src/hl2rtx_engine.cpp).
   'hl2rtx': {
     'cpu': 'x86', 'what': 'Half-Life 2 RTX', 'args': x86_args + ['-DPROXY_GAME_HL2RTX'],

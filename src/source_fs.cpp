@@ -536,6 +536,13 @@ void index() {
     addLoose(g_root + L"\\" + dir);
     addVpk(g_root + L"\\" + std::wstring(dir) + L"\\pak01_dir.vpk");
   }
+#elif defined(PROXY_GAME_INFRA)
+  // infra/gameinfo.txt has the mod alone, as Portal 2's; loose, then its
+  // packages, then platform. The maps are in the packages.
+  addLoose(g_root + L"\\infra");
+  for (const wchar_t *vpk : {L"pak01", L"pak02"})
+    addVpk(g_root + L"\\infra\\" + vpk + L"_dir.vpk");
+  addLoose(g_root + L"\\platform");
 #elif defined(PROXY_GAME_HL2RTX)
   // hl2rtx/gameinfo.txt SearchPaths (game paths, in order): hl2rtx/custom/*,
   // the mod, Half-Life 2's packages, Mapbase's (mapbase_hl2/*, its shared

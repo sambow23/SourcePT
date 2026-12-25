@@ -1466,9 +1466,9 @@ NamedTexture &namedTexture(const std::string &name, uint32_t frame = 0) {
   return it->second;
 }
 
-#if defined(PROXY_GAME_PORTAL2)
+#if defined(PROXY_PORTAL2_BRANCH)
 // Textures the proxy reads from the game's files: the maps of a PBR
-// conversion the engine does not upload. Portal 2 runs without bump mapping
+// conversion the engine does not upload. Portal 2 (and INFRA) runs without bump mapping
 // (x86_engine: mat_fastnobump, gpu_level 0) and loads no normal map, so no
 // surface of the map had one, and a material waiting for one stayed
 // untextured (bsp_world submit). By name; a null record: the file gave no
@@ -1787,7 +1787,7 @@ PbrMaps pbrMapsFor(const RemixTexture &t, const engine_materials::Shading &s, bo
     if (name == s.base)
       return t.hash;
     uint64_t hash = maskTextureHash(name, false);
-#if defined(PROXY_GAME_PORTAL2)
+#if defined(PROXY_PORTAL2_BRANCH)
     if (!hash)
       hash = fileTextureHash(name);
 #endif
@@ -5219,6 +5219,8 @@ bool loadMap(const char *name) {
   resetSky(name);
 #ifdef PROXY_GAME_PORTAL2
   portal2::reset(g_api);
+#endif
+#ifdef PROXY_PORTAL2_BRANCH
   forgetFileTextures();
 #endif
 #ifdef PROXY_GAME_SFM

@@ -33,6 +33,8 @@
 #include "slots_shaderapi_sdk2013mp.h"
 #elif defined(PROXY_GAME_PORTAL2)
 #include "slots_shaderapi_portal2.h"
+#elif defined(PROXY_GAME_INFRA)
+#include "slots_shaderapi_infra.h"
 #elif defined(PROXY_GAME_SFM)
 #include "slots_shaderapi_sfm.h"
 #endif
