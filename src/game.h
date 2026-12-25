@@ -738,15 +738,15 @@ constexpr unsigned kSlotAppendParm = 5, kSlotFindParm = 10;
 // Fistful of Frags: their engine_lights (sdk2013_x32_engine.cpp,
 // fof_engine.cpp) reads the projected textures and leaves the engine's passes
 // alone, which without this lit every decal in the beam at full brightness.
-// Portal 2 and INFRA: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. The source-built engine has it forced 0
-// too (source_engine.cpp), but still draws the decals in the beam that way.
+// Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
+// its additive draws is taken for one. INFRA and the source-built engine have it
+// forced 0 too (source_engine.cpp), but still draw the decals in the beam that way.
 // L4D2, Half-Life 2 RTX, Source SDK
 // 2013 Multiplayer x64 have no projected textures (engine_lights::current()
 // is null). Source Filmmaker: its lights are projected textures, read by
 // engine_lights (no cvar is forced there: the engine draws its passes).
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
-    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM) || defined(PROXY_GAME_SOURCE_ENGINE)
+    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM) || defined(PROXY_GAME_SOURCE_ENGINE) || defined(PROXY_GAME_INFRA)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;
