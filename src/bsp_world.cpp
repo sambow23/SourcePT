@@ -598,6 +598,21 @@ bool textureHasAlpha(const std::string &name) {
   return (flags & 0x3000) != 0;
 }
 
+// A texture's size, as its file has it. False: no such file.
+bool textureSize(const std::string &name, float size[2]) {
+  const std::string path = vtfPath(name);
+  std::vector<uint8_t> header;
+  if ((!fs::read(path, header, 0, 64) || header.size() < 24) &&
+      (!fs::engineReadFile(path, header, 0, 64) || header.size() < 24))
+    return false;
+  uint16_t dimensions[2];
+  std::memcpy(dimensions, header.data() + 16, 4);
+  if (std::memcmp(header.data(), "VTF", 4) != 0 || !dimensions[0] || !dimensions[1])
+    return false;
+  size[0] = dimensions[0], size[1] = dimensions[1];
+  return true;
+}
+
 // Whether a texture specifies point sampling (TEXTUREFLAGS_POINTSAMPLE = 0x1).
 bool texturePointSample(const std::string &name) {
   const std::string path = vtfPath(name);
@@ -1221,6 +1236,7 @@ struct World {
            skyStandInProps = 0, skyCoplanarPieces = 0;
   uint64_t frames = 0;
   // Statistics.
+  uint32_t resizedMappings = 0; // materials whose texture is not of the size the map records
   uint32_t faces = 0, displacements = 0, skyFaces = 0, skippedTranslucent = 0, skippedIgnored = 0, keptIgnored = 0, triangles = 0;
   uint32_t propModelsFailed = 0, propParts = 0, skyProps = 0;
   uint32_t skyPropsByLeaf = 0; // of skyProps: told by their leaves (origin in solid)
@@ -4483,11 +4499,36 @@ bool build(const Bsp &bsp) {
       behindOf[&geometry] = &groupFor(centroid, sky, materialIndex, true, 2);
     return geometry;
   };
+  // What a surface's texel coordinates are divided by: the size of its
+  // material's $basetexture, as the engine's (GetMappingWidth). The map's own
+  // record is what the compiler found, which reads %tooltexture before: all of
+  // INFRA's blended terrain names a 128x128 preview for 1024x1024 textures,
+  // and was tiled eight times too often. It serves where there is no file (a
+  // render target, water without a base texture).
+  std::vector<std::array<float, 2>> mappingSizes(texDataCount);
+  auto mappingSize = [&](const TexData &td) -> const std::array<float, 2> & {
+    auto &size = mappingSizes[size_t(&td - texDatas)];
+    if (size[0] > 0)
+      return size;
+    size = {td.width > 0 ? float(td.width) : 1, td.height > 0 ? float(td.height) : 1};
+    KeyValues kv;
+    if (td.nameId >= 0 && size_t(td.nameId) < stringTableCount && size_t(stringTable[td.nameId]) < stringsLength) {
+      const char *name = strings + stringTable[td.nameId];
+      float actual[2];
+      if (loadMaterial(std::string(name, strnlen(name, stringsLength - stringTable[td.nameId])), kv) &&
+          !kv.values["$basetexture"].empty() && textureSize(kv.values["$basetexture"], actual) &&
+          (actual[0] != size[0] || actual[1] != size[1])) {
+        size = {actual[0], actual[1]};
+        ++g_world.resizedMappings;
+      }
+    }
+    return size;
+  };
   auto vertex = [&](const float p[3], const float n[3], const TexInfo &ti, const TexData &td) {
     remixapi_HardcodedVertex v = {};
     std::memcpy(v.position, p, 12);
     std::memcpy(v.normal, n, 12);
-    const float w = td.width > 0 ? float(td.width) : 1, h = td.height > 0 ? float(td.height) : 1;
+    const auto [w, h] = mappingSize(td);
     v.texcoord[0] = (dot(ti.textureVecs[0], p) + ti.textureVecs[0][3]) / w;
     v.texcoord[1] = (dot(ti.textureVecs[1], p) + ti.textureVecs[1][3]) / h;
     v.color = 0xffffffff;
@@ -7264,6 +7305,8 @@ void dumpStatistics(FILE *out) {
   for (const auto &[key, model] : g_world.propModels)
     propModelsLeft += model.parts.empty() && model.engineParts;
   fprintf(out, "   lamps behind glass ($localrefract): %u model parts set back behind a sheet\n", g_world.lampFaces);
+  fprintf(out, "   BSP materials mapped by their texture's own size, not the map's record: %u\n",
+          g_world.resizedMappings);
   fprintf(out,
           "   BSP world %s: faces %u displacements %u (sky %u) triangles %u | materials %u/%zu resolved | groups %zu "
           "(meshes %u) | left to the engine: translucent %u, ignored %u | rtx.conf-ignored brush materials kept %u | sky camera %d | corners with smoothed normals %u\n"
