@@ -630,6 +630,20 @@ HRESULT STDMETHODCALLTYPE textureLockRect(IDirect3DTexture9 *self, UINT level, D
   return hr;
 }
 
+// Level 0 was written whole. Without the memory for it the texture goes
+// without its replacement in the scene; the game goes on.
+void textureUpload(IDirect3DTexture9 *texture, const D3DSURFACE_DESC &desc, const TextureLock &l) {
+  try {
+    remix::onTextureUpload(texture, desc.Width, desc.Height, desc.Format, l.bits, l.pitch, texture->GetLevelCount());
+    if (desc.Pool == D3DPOOL_MANAGED)
+      remix::onTextureReadable(texture);
+  } catch (const std::bad_alloc &) {
+    static std::atomic<uint32_t> failures{0};
+    if (const uint32_t n = ++failures; (n & (n - 1)) == 0)
+      diag::stage("out of memory for a texture's upload (%ux%u; %u so far)", desc.Width, desc.Height, n);
+  }
+}
+
 HRESULT STDMETHODCALLTYPE textureUnlockRect(IDirect3DTexture9 *self, UINT level) {
   TextureLock l;
   {
@@ -656,7 +670,7 @@ HRESULT STDMETHODCALLTYPE textureUnlockRect(IDirect3DTexture9 *self, UINT level)
       const bool whole = !l.hasRect || (l.rect.left == 0 && l.rect.top == 0 && UINT(l.rect.right) >= desc.Width &&
                                         UINT(l.rect.bottom) >= desc.Height);
       if (whole)
-        remix::onTextureUpload(self, desc.Width, desc.Height, desc.Format, l.bits, l.pitch, self->GetLevelCount());
+        textureUpload(self, desc, l);
       else {
         ++g_stats.partialTextureLocks;
         remix::onTexturePartialUpload(self, desc.Width, desc.Height, desc.Format, l.rect, l.bits, l.pitch);
@@ -761,8 +775,7 @@ HRESULT STDMETHODCALLTYPE surfaceUnlockRect(IDirect3DSurface9 *self) {
                                       UINT(l.rect.bottom) >= desc.Height);
     if (IDirect3DTexture9 *texture = levelZeroTexture(self)) {
       if (whole)
-        remix::onTextureUpload(texture, desc.Width, desc.Height, desc.Format, l.bits, l.pitch,
-                               texture->GetLevelCount());
+        textureUpload(texture, desc, l);
       else {
         ++g_stats.partialTextureLocks;
         remix::onTexturePartialUpload(texture, desc.Width, desc.Height, desc.Format, l.rect, l.bits, l.pitch);

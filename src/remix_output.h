@@ -149,6 +149,11 @@ void onDraw(const Draw &draw);
 // row, or per block row for BC formats; `levels`: the texture's mip count).
 void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, const uint8_t *data,
                      uint32_t pitch, uint32_t levels);
+// After onTextureUpload, of a texture whose pixels D3D keeps where they can be
+// read again (the managed pool): the proxy's own copy of them, for the UI, is
+// dropped and read back when something asks for it. Most textures are never
+// drawn in 2D; their copies were 190 MiB of a 32-bit game's address space.
+void onTextureReadable(const void *texture);
 // A whole level above 0 was written (`width`, `height`: level 0's).
 void onTextureLevel(const void *texture, uint32_t level, uint32_t width, uint32_t height, uint32_t levelWidth,
                     uint32_t levelHeight, D3DFORMAT format, const uint8_t *data, uint32_t pitch, uint32_t levels);

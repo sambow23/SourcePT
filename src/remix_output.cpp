@@ -560,6 +560,10 @@ struct CpuTexture {
   // Texels changed since registration (x0, y0, x1, y1; empty: x1 <= x0):
   // forwarded as a region update (Chromium repaints dirty rectangles).
   uint32_t dirty[4] = {};
+  // The texture `data` can be read from again (onTextureReadable), else null:
+  // `data` is empty while nothing needs it (cpuPixels).
+  IDirect3DTexture9 *source = nullptr;
+  uint32_t uploads = 0; // whole ones: a texture written again and again keeps its copy
   void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     x1 = std::min(x1, width);
     y1 = std::min(y1, height);
@@ -615,6 +619,36 @@ bool levelLayout(D3DFORMAT format, uint32_t width, uint32_t height, uint32_t &ro
   default:
     return false;
   }
+}
+
+// The copy's pixels, read back if they were dropped (empty: the read failed).
+// Caller holds g_textureLock.
+std::atomic<uint32_t> g_cpuReadbacks{0};
+std::vector<uint8_t> &cpuPixels(CpuTexture &cpu) {
+  uint32_t rowBytes, rows;
+  if (!cpu.data.empty() || !cpu.source || !levelLayout(cpu.format, cpu.width, cpu.height, rowBytes, rows))
+    return cpu.data;
+  D3DLOCKED_RECT locked = {};
+  if (FAILED(cpu.source->LockRect(0, &locked, nullptr, D3DLOCK_READONLY)))
+    return cpu.data;
+  if (locked.pBits) {
+    cpu.data.resize(size_t(rowBytes) * rows);
+    for (uint32_t y = 0; y < rows; ++y)
+      std::memcpy(cpu.data.data() + size_t(y) * rowBytes, static_cast<const uint8_t *>(locked.pBits) + size_t(y) * locked.Pitch,
+                  rowBytes);
+    if (cpu.format == D3DFMT_X8R8G8B8) // as onTextureUpload stores it
+      for (size_t i = 3; i < cpu.data.size(); i += 4)
+        cpu.data[i] = 0xff;
+  }
+  cpu.source->UnlockRect(0);
+  ++g_cpuReadbacks;
+  return cpu.data;
+}
+
+// Done with pixels that can be read back.
+void dropCpuPixels(CpuTexture &cpu) {
+  if (cpu.source)
+    std::vector<uint8_t>().swap(cpu.data);
 }
 
 // CPU copies feed UI textures (RegisterUITexture). GMod's Chromium panels
@@ -3288,6 +3322,12 @@ remixapi_UITextureHandle uiTextureFor(const void *texture) {
       return 0;
 #else
   if (t.registeredVersion != t.version) {
+    if (cpuPixels(t).empty())
+      return 0;
+    struct Drop {
+      CpuTexture &t;
+      ~Drop() { dropCpuPixels(t); }
+    } drop{t};
 #endif
     Timer timer(g_usUiRegister);
     ++g_uiRegistrations;
@@ -5230,7 +5270,16 @@ bool loadMap(const char *name) {
   bsp::LoadOptions options;
   options.lightStylesAvailable = engine_lights::stylesActive();
   const ULONGLONG began = GetTickCount64();
-  const bool loaded = bsp::load(g_api, name ? name : "", options);
+  bool loaded = false;
+  try {
+    loaded = bsp::load(g_api, name ? name : "", options);
+  } catch (const std::exception &failure) {
+    // Out of address space (a 32-bit game), most likely: the engine draws this
+    // map's world itself.
+    diag::stage("BSP world of %s: given up: %s", name ? name : "", failure.what());
+    fs::setPakfile(nullptr);
+    bsp::load(g_api, "", options);
+  }
   if (name && *name)
     diag::stage("BSP world of %s: %s in %llu ms: %s", name, loaded ? "loaded" : "not loaded",
                 static_cast<unsigned long long>(GetTickCount64() - began), bsp::loadTimings().c_str());
@@ -12020,6 +12069,8 @@ void storeCpuCopy(const void *texture, uint32_t width, uint32_t height, D3DFORMA
   cpu->height = height;
   cpu->format = format;
   cpu->data = std::move(pixels);
+  cpu->source = nullptr;
+  ++cpu->uploads;
   cpu->touch(0, 0, width, height);
   ++cpu->version;
 }
@@ -12374,6 +12425,24 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
     cpu->data.assign(size_t(rowBytes) * rows, 0);
 #endif
   }
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  if (cpu->source) {
+    // Written in part from now on: the copy stays. The texture is locked for
+    // this very write, so its pixels are read around the locked rectangle
+    // (a managed texture's lock is a window into its one system copy).
+    if (cpu->data.empty()) {
+      cpu->data.resize(size_t(rowBytes) * rows);
+      const uint8_t *top = data - size_t(y0) * pitch - size_t(x0) * unitBytes;
+      for (uint32_t y = 0; y < rows; ++y)
+        std::memcpy(cpu->data.data() + size_t(y) * rowBytes, top + size_t(y) * pitch, rowBytes);
+      // What this write changed is not known any more.
+      cpu->touch(0, 0, width, height);
+      ++cpu->version;
+    }
+    cpu->source = nullptr;
+    cpu->uploads = 3;
+  }
+#endif
   // GMod rewrites a Chromium page's whole rectangle on every repaint: only
   // the bytes that differ from the copy mark it dirty (the region forwarded
   // to the runtime), unchanged rows are not even copied.
@@ -13648,8 +13717,29 @@ void onTextureSubCopy(const void *source, const void *destination, const RECT *s
   else
     g_lastUploads.erase(destination);
   auto cpu = g_cpuTextures.find(source);
-  if (cpu != g_cpuTextures.end())
+  if (cpu != g_cpuTextures.end()) {
+    if (cpu->second) { // shared from here on, and may outlive the source
+      cpuPixels(*cpu->second);
+      cpu->second->source = nullptr;
+    }
     g_cpuTextures[destination] = cpu->second;
+  }
+#endif
+}
+
+void onTextureReadable(const void *texture) {
+#if !defined(PROXY_GAME_SDK2013SP_X32)
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  const auto it = g_cpuTextures.find(texture);
+  if (it == g_cpuTextures.end() || !it->second || it->second.use_count() > 1)
+    return;
+  CpuTexture &cpu = *it->second;
+  // DXT3 is kept as DXT5 (onTextureUpload): not what D3D has.
+  if (cpu.uploads > 2 || (cpu.format != D3DFMT_A8R8G8B8 && cpu.format != D3DFMT_X8R8G8B8 &&
+                          cpu.format != D3DFMT_DXT1 && cpu.format != D3DFMT_DXT5))
+    return;
+  cpu.source = const_cast<IDirect3DTexture9 *>(static_cast<const IDirect3DTexture9 *>(texture));
+  dropCpuPixels(cpu);
 #endif
 }
 
@@ -14420,6 +14510,7 @@ void dumpStatistics(FILE *out) {
     size_t bytes = 0;
     for (auto &[t, c] : g_cpuTextures)
       bytes += c->data.size();
+    fprintf(out, "   CPU texture copies read back since the last dump: %u\n", g_cpuReadbacks.exchange(0));
     fprintf(out, "   CPU texture copies: %.1f MiB; UI texture registrations per frame %.2f, region updates %.2f (%.2f MiB, %.2f ms, runtime %.2f ms)\n",
             bytes / 1048576.0, g_uiRegistrations.exchange(0) / f, g_uiRegionUpdates.exchange(0) / f,
             g_uiRegisteredBytes.exchange(0) / f / 1048576.0,
@@ -14572,7 +14663,7 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
   auto it = g_cpuTextures.find(texture);
   if (it == g_cpuTextures.end())
     return false;
-  const auto &t = *it->second;
+  auto &t = *it->second;
   const bool wide = t.format == D3DFMT_A8R8G8B8 || t.format == D3DFMT_X8R8G8B8;
 #if defined(PROXY_GAME_SDK2013SP_X32)
   if (!wide && t.format != D3DFMT_DXT1 && t.format != D3DFMT_DXT5 && !isUnpackFormat(t.format))
@@ -14600,6 +14691,8 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
   version = t.version;
   bgra = wide;
   if (pixels) {
+    if (cpuPixels(t).empty())
+      return false;
     if (t.format == D3DFMT_DXT1)
       *pixels = formats::decodeBC1(t.data.data(), t.width, t.height);
     else if (t.format == D3DFMT_DXT5)
@@ -14611,6 +14704,7 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
         for (size_t i = 3; i < pixels->size(); i += 4)
           (*pixels)[i] = 0xff;
     }
+    dropCpuPixels(t);
     if (pixels->size() != size_t(width) * height * 4)
       return false;
   }

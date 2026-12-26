@@ -1139,10 +1139,5 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   } else if (reason == DLL_PROCESS_DETACH) {
     proxy::diag::uninstall();
   }
-#ifdef PROXY_GAME_SDK2013SP_X32
-  else if (reason == DLL_PROCESS_DETACH) {
-    proxy::diag::uninstall();
-  }
-#endif
   return TRUE;
 }

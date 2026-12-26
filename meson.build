@@ -62,6 +62,11 @@ x86_sources = ['src/gmod_only_stubs.cpp', 'src/pe_module.cpp', 'src/bridge_ui.cp
 if cpu == 'x86' and is_gcc_syntax
   link_args += '-Wl,--enable-stdcall-fixup'
 endif
+# src/entry.cpp
+entry_args = []
+if is_gcc_syntax
+  entry_args = cpu == 'x86' ? ['-Wl,-e,_ProxyEntry@12'] : ['-Wl,-e,ProxyEntry']
+endif
 
 # The variants: the architecture, the define src/game.h reads, what the
 # variant adds to the common sources, and its exports.
@@ -175,13 +180,13 @@ if game != 'all'
       variant['what'], variant['cpu'] == 'x86_64' ? '64-bit' : '32-bit', cross_files[variant['cpu']]))
   endif
   cpp_args = common_args + variant['args']
-  shared_library('shaderapidx9', common_sources + variant['sources'],
+  shared_library('shaderapidx9', common_sources + variant['sources'] + ['src/entry.cpp'],
     include_directories: proxy_inc,
     dependencies: [dxso_dep, bcrypt_dep],
     cpp_args: cpp_args,
     name_prefix: '',
     vs_module_defs: variant['def'],
-    link_args: link_args,
+    link_args: link_args + entry_args,
   )
 else
   # Every variant of this architecture in one DLL. Each is compiled as it is
@@ -215,13 +220,13 @@ else
   endforeach
   variants_h = configure_file(output: 'proxy_variants.h',
     configuration: {'PROXY_VARIANT_LIST': variant_list})
-  shared_library('shaderapidx9', 'src/dispatch.cpp', variants_h,
+  shared_library('shaderapidx9', 'src/dispatch.cpp', 'src/entry.cpp', variants_h,
     link_whole: variant_libraries,
     dependencies: [dxso_dep, bcrypt_dep],
     cpp_args: common_args,
     name_prefix: '',
     vs_module_defs: cpu == 'x86_64' ? 'shaderapidx9_all_x64.def' : 'shaderapidx9_all_x86.def',
-    link_args: link_args,
+    link_args: link_args + entry_args,
   )
   # The development fixtures below are Garry's Mod's.
   cpp_args = common_args + variants['gmod']['args']

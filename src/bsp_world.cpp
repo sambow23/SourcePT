@@ -150,36 +150,26 @@ static_assert(sizeof(Face) == 56 && sizeof(TexInfo) == 72 && sizeof(TexData) == 
                   sizeof(Leaf) == 32 && sizeof(Model) == 48 && sizeof(DispInfo) == 176 && sizeof(DispVert) == 20 && sizeof(Overlay) == 352,
               "BSP layouts");
 
+// The map file, its lumps read as they are asked for: most of it is the
+// pakfile and baked lighting, which nothing here wants in memory. (All of a
+// 150 MiB map in one block, and its pakfile copied out of it, ran a 32-bit
+// game out of address space at a map change.)
 class Bsp {
 public:
-  std::vector<uint8_t> data;
-  bool open(const std::wstring &path) {
-    FILE *f = _wfopen(path.c_str(), L"rb");
-    if (!f) {
+  std::shared_ptr<const fs::File> file;
+  bool open(std::shared_ptr<const fs::File> map) {
+    file = std::move(map);
+    if (!file) {
       error = "cannot open the map file";
       return false;
     }
-    _fseeki64(f, 0, SEEK_END);
-    data.resize(size_t(_ftelli64(f)));
-    _fseeki64(f, 0, SEEK_SET);
-    const bool ok = fread(data.data(), 1, data.size(), f) == data.size();
-    fclose(f);
-    if (!ok)
-      error = "cannot read the map file";
-    return ok && parse();
-  }
-  // A map read through the file system (e.g. from a workshop addon).
-  bool open(std::vector<uint8_t> bytes) {
-    data = std::move(bytes);
-    return parse();
-  }
-  bool parse() {
-    int32_t version = 0;
-    if (data.size() < 1036 || std::memcmp(data.data(), "VBSP", 4) != 0) {
+    if (file->size() < sizeof(header) || !file->read(0, header, sizeof(header)) ||
+        std::memcmp(header, "VBSP", 4) != 0) {
       error = "not a VBSP file";
       return false;
     }
-    std::memcpy(&version, data.data() + 4, 4);
+    int32_t version = 0;
+    std::memcpy(&version, header + 4, 4);
     if (version < 19 || version > 22) {
       error = "BSP version not 19 to 22";
       return false;
@@ -189,55 +179,66 @@ public:
     // era, Portal 2's) keep the standard order. As NikNaks: a first field of
     // at most 8 in lump 0 (planes) is a version, not a file offset.
     int32_t first;
-    std::memcpy(&first, data.data() + 8, 4);
+    std::memcpy(&first, header + 8, 4);
     versionFirst = version == 21 && first >= 0 && first <= 8;
-    // Compressed lumps ("LZMA": TF2's and other newer maps), decoded once.
-    // One that does not decode reads as missing.
-    unpacked.assign(64, {});
-    for (int i = 0; i < 64; ++i) {
-      size_t offset, length;
-      if (span(i, offset, length) && length >= 4 && std::memcmp(data.data() + offset, "LZMA", 4) == 0) {
-        compressed.push_back(i);
-        if (!lzma::decodeSource(data.data() + offset, length, unpacked[size_t(i)]))
-          unpacked[size_t(i)].clear();
-      }
-    }
     return true;
   }
   bool versionFirst = false;
-  const char *error = "not read"; // why parse failed
-  std::vector<std::vector<uint8_t>> unpacked; // decoded compressed lumps, by index
-  std::vector<int> compressed;                // their indices
+  const char *error = "not read"; // why open failed
   // A lump's place in the file (as stored: compressed or not).
   bool span(int index, size_t &offset, size_t &length) const {
-    int32_t header[4];
-    std::memcpy(header, data.data() + 8 + index * 16, 16);
-    const int32_t ofs = versionFirst ? header[1] : header[0], len = versionFirst ? header[2] : header[1];
+    int32_t fields[4];
+    std::memcpy(fields, header + 8 + index * 16, 16);
+    const int32_t ofs = versionFirst ? fields[1] : fields[0], len = versionFirst ? fields[2] : fields[1];
     offset = size_t(ofs);
     length = size_t(len);
-    return ofs >= 0 && len >= 0 && offset + length <= data.size();
+    return ofs >= 0 && len >= 0 && uint64_t(offset) + length <= file->size();
   }
+  // Kept from its first use on (the pointers stay good as long as the map
+  // does). Compressed lumps ("LZMA": TF2's and other newer maps) are decoded;
+  // one that does not decode, or cannot be read, is missing.
   template <typename T> std::pair<const T *, size_t> lump(int index) const {
-    size_t offset, length;
-    if (!span(index, offset, length))
-      return {nullptr, 0};
-    const uint8_t *at = data.data() + offset;
-    if (length >= 4 && std::memcmp(at, "LZMA", 4) == 0) {
-      const auto &decoded = unpacked[size_t(index)];
-      at = decoded.data();
-      length = decoded.size();
-      if (!length)
-        return {nullptr, 0};
+    auto &kept = lumps[size_t(index)];
+    if (!kept.read) {
+      kept.read = true;
+      size_t offset, length;
+      kept.present = span(index, offset, length) && file->read(offset, length, kept.data);
+      if (kept.present && length >= 4 && std::memcmp(kept.data.data(), "LZMA", 4) == 0) {
+        std::vector<uint8_t> decoded;
+        kept.present = lzma::decodeSource(kept.data.data(), length, decoded) && !decoded.empty();
+        kept.data = std::move(decoded);
+      }
     }
-    if (length % sizeof(T))
+    if (!kept.present || kept.data.size() % sizeof(T))
       return {nullptr, 0};
-    return {reinterpret_cast<const T *>(at), length / sizeof(T)};
+    // An empty lump is there all the same.
+    static const T none{};
+    return {kept.data.empty() ? &none : reinterpret_cast<const T *>(kept.data.data()), kept.data.size() / sizeof(T)};
+  }
+  // A game lump's bytes, which its directory places in the file: `size` of
+  // them, or an LZMA blob (its own header has its length) that decodes to them.
+  bool gameLump(size_t offset, size_t size, bool compressed, std::vector<uint8_t> &out) const {
+    if (!compressed)
+      return file->read(offset, size, out);
+    uint32_t blob[3]; // "LZMA", decoded size, stored size; then 5 bytes of properties
+    std::vector<uint8_t> stored;
+    return file->read(offset, blob, sizeof(blob)) &&
+           file->read(offset, size_t(std::min<uint64_t>(uint64_t(blob[2]) + 17, file->size() - offset)), stored) &&
+           lzma::decodeSource(stored.data(), stored.size(), out);
   }
   int32_t lumpVersion(int index) const {
     int32_t v;
-    std::memcpy(&v, data.data() + 8 + index * 16 + (versionFirst ? 0 : 8), 4);
+    std::memcpy(&v, header + 8 + index * 16 + (versionFirst ? 0 : 8), 4);
     return v;
   }
+
+private:
+  struct Kept {
+    bool read = false, present = false;
+    std::vector<uint8_t> data;
+  };
+  uint8_t header[1036] = {};
+  mutable std::array<Kept, 64> lumps;
 };
 
 // --- Materials (VMT) and texture hashes (VTF) --------------------------------
@@ -3155,7 +3156,6 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
   }();
   if (!enabled)
     return;
-  const auto &file = bsp.data;
   const auto [directory, bytes] = bsp.lump<uint8_t>(kGameLump);
   if (!directory || bytes < 4)
     return;
@@ -3173,8 +3173,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
     std::memcpy(&offset, directory + 12 + i * 16, 4);
     std::memcpy(&size, directory + 16 + i * 16, 4);
     // Flag 1: compressed (an LZMA blob there; size is the decoded size).
-    if (id == 0x73707270 && offset > 0 && size > 0 && size_t(offset) < file.size() &&
-        ((flags & 1) || size_t(offset) + size <= file.size())) {
+    if (id == 0x73707270 && offset > 0 && size > 0 && size_t(offset) < bsp.file->size() &&
+        ((flags & 1) || uint64_t(offset) + size <= bsp.file->size())) {
       start = size_t(offset);
       length = size_t(size);
       compressedProps = (flags & 1) != 0;
@@ -3185,12 +3185,8 @@ template <typename InSky> void loadProps(const Bsp &bsp, const InSky &inSky) {
   if (!length || version < 4)
     return;
   std::vector<uint8_t> lump;
-  if (compressedProps) {
-    if (!lzma::decodeSource(file.data() + start, file.size() - start, lump))
-      return;
-  } else {
-    lump.assign(file.begin() + start, file.begin() + start + length);
-  }
+  if (!bsp.gameLump(start, length, compressedProps, lump))
+    return;
   const int32_t names = i32(lump, 0);
   size_t at = 4 + size_t(std::max(names, 0)) * 128;
   const int32_t leaves = i32(lump, at);
@@ -3327,7 +3323,6 @@ bool detailEnabled() {
 // A game lump by its id ("dprp" read as a little-endian int), decoded when
 // compressed, and its version. False: the map has none.
 bool gameLump(const Bsp &bsp, uint32_t wanted, std::vector<uint8_t> &out, uint16_t &version) {
-  const auto &file = bsp.data;
   const auto [directory, bytes] = bsp.lump<uint8_t>(kGameLump);
   if (!directory || bytes < 4)
     return false;
@@ -3341,16 +3336,11 @@ bool gameLump(const Bsp &bsp, uint32_t wanted, std::vector<uint8_t> &out, uint16
     std::memcpy(&lumpVersion, directory + 10 + i * 16, 2);
     std::memcpy(&offset, directory + 12 + i * 16, 4);
     std::memcpy(&size, directory + 16 + i * 16, 4);
-    if (uint32_t(id) != wanted || offset <= 0 || size <= 0 || size_t(offset) >= file.size())
+    if (uint32_t(id) != wanted || offset <= 0 || size <= 0 || size_t(offset) >= bsp.file->size())
       continue;
     version = lumpVersion;
     // Flag 1: compressed (an LZMA blob there), as loadProps reads "sprp".
-    if (flags & 1)
-      return lzma::decodeSource(file.data() + offset, file.size() - size_t(offset), out);
-    if (size_t(offset) + size_t(size) > file.size())
-      return false;
-    out.assign(file.begin() + offset, file.begin() + offset + size);
-    return true;
+    return bsp.gameLump(size_t(offset), size_t(size), (flags & 1) != 0, out);
   }
   return false;
 }
@@ -5484,10 +5474,9 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
   // A loose map file, else through the file system (workshop addons, etc.).
   const std::string file = "maps/" + lower(mapName) + ".bsp";
   const std::wstring path = fs::locate(file);
-  std::vector<uint8_t> bytes;
-  const bool found = !path.empty() || fs::read(file, bytes);
-  if (!found || !(path.empty() ? bsp.open(std::move(bytes)) : bsp.open(path))) {
-    g_inactiveReason = found ? bsp.error : "map file not found in the search paths";
+  const auto map = path.empty() ? fs::File::open(file) : fs::File::openLoose(path);
+  if (!bsp.open(map)) {
+    g_inactiveReason = map || !path.empty() ? bsp.error : "map file not found in the search paths";
     sendPartition(nullptr);
     return false;
   }
@@ -5497,7 +5486,14 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     const auto destination = length && length < 32768 ? std::filesystem::path(overridePath)
         : std::filesystem::path(gameRoot()) / L"garrysmod/data/openremix/cubemaps" / (mapName + ".cubemaps.bin");
     try {
-      g_cubemapOverrides.configure(bsp.data, XXH3_64bits(mapName.data(), mapName.size()) | 1, destination);
+      g_cubemapOverrides.configure([file, path] {
+        const auto map = path.empty() ? fs::File::open(file) : fs::File::openLoose(path);
+        if (!map)
+          throw std::runtime_error("Cannot open the map file for its fingerprint");
+        return cubemaps::fingerprint(map->size(), [&](uint64_t offset, uint8_t *to, size_t length) {
+          return map->read(offset, to, length);
+        });
+      }, XXH3_64bits(mapName.data(), mapName.size()) | 1, destination);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "Cubemap authoring unavailable: %s\n", error.what());
     }
@@ -5509,8 +5505,10 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     g_inactiveReason = "off (OPENREMIX_PROXY_BSP_WORLD=0)";
     return false;
   }
-  const auto [pak, pakBytes] = bsp.lump<uint8_t>(kPakfile);
-  fs::setPakfile(pak ? std::vector<uint8_t>(pak, pak + pakBytes) : std::vector<uint8_t>());
+  if (size_t pak, pakBytes; bsp.span(kPakfile, pak, pakBytes))
+    fs::setPakfile(bsp.file, pak, pakBytes);
+  else
+    fs::setPakfile(nullptr);
   g_world.map = lower(mapName);
   invalidateBakeScene();
   loadLap("partition and pakfile");
@@ -5573,7 +5571,7 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
       }
     }
   }
-  fs::setPakfile({});
+  fs::setPakfile(nullptr);
   loadLap("indices and sky");
   if (!g_active)
     g_world = World{};
