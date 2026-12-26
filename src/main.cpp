@@ -1129,6 +1129,26 @@ static void preferCachedDxvkBuffers() {
   SetEnvironmentVariableA("DXVK_CONFIG", value.c_str());
 }
 
+// The game's window in real pixels. Windows gives a program that does not
+// declare DPI awareness (infra.exe) a scaled-down view of a scaled display,
+// while the runtime in the bridge host sees the real one: on a display at
+// 150% it drew 2880x1620 for a window whose surface is 1920x1080, and only
+// the picture's top left corner was shown. This runs before the engine makes
+// its window. Nothing changes for a program that is aware already. Not Source
+// Filmmaker: its editor's own interface relies on being scaled.
+static void useRealPixels() {
+#if !defined(_WIN64) && !defined(PROXY_GAME_SFM)
+  if (IsProcessDPIAware())
+    return;
+  using SetContextFn = BOOL(WINAPI *)(HANDLE);
+  const auto set = reinterpret_cast<SetContextFn>(
+      reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+  // -4: per monitor, version 2 (Windows 10 1703), as SDL sets for the runtime.
+  const bool done = (set && set(reinterpret_cast<HANDLE>(-4))) || SetProcessDPIAware();
+  proxy::diag::stage("the game does not declare DPI awareness: %s", done ? "set for it" : "could not be set");
+#endif
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     g_self = instance;
@@ -1136,6 +1156,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     proxy::diag::install(instance);
     proxy::diag::stage("proxy loaded");
     preferCachedDxvkBuffers();
+    useRealPixels();
   } else if (reason == DLL_PROCESS_DETACH) {
     proxy::diag::uninstall();
   }
