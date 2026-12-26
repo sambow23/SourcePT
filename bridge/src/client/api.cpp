@@ -271,9 +271,15 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Startup(const remixapi_Startu
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Shutdown(void) {
   GUARD();
-  const auto result = call(begin(Op::Shutdown));
+  // Under a second as a rule. Now and then the display driver never returns
+  // from vkDestroyDevice (a lock of its own), and the game, waiting for the
+  // reply, stayed in the task manager after it was quit. The host holds
+  // nothing the game needs any more: it is ended instead.
+  constexpr uint32_t kShutdownLimit = 3000;
+  auto &e = begin(Op::Shutdown);
+  const bool done = state().transport.finish(state().transport.submit(e.buffer(), true), kShutdownLimit);
   state().runtimeStarted = false;
-  return result;
+  return done ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
 }
 
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_Present(const remixapi_PresentInfo *info) {
