@@ -39,6 +39,7 @@
 
 #include "api_lights.h"
 #include "diag.h"
+#include "engine_hooks.h"
 #include "game.h"
 
 #include <remix/remix_c.h>
@@ -195,6 +196,10 @@ function st.SetSkySun(dir)
   if not dir then return rawSkyLights(0) end
   return rawSkyLights(1, dir.x, dir.y, dir.z, 0, 0, 0, -1)
 end
+local rawPrimaryHidden = st.SetPrimaryHiddenRaw
+function st.SetPrimaryHidden(enable)
+  rawPrimaryHidden(enable and 1 or 0)
+end
 )lua";
 
 uint64_t lightId(lua_State *L, int index) { return static_cast<uint64_t>(static_cast<int64_t>(g_lua.tonumber(L, index))); }
@@ -315,6 +320,12 @@ int setSkyLightsRaw(lua_State *L) {
   return 1;
 }
 
+int setPrimaryHiddenRaw(lua_State *L) {
+  const bool on = g_lua.gettop(L) >= 1 && g_lua.tonumber(L, 1) != 0;
+  engine::marker(on ? "openremix:primary_hidden 1" : "openremix:primary_hidden 0");
+  return 0;
+}
+
 // Run in the client's state each view: makes the table where there is none
 // (a new state: a map was loaded).
 int registerTable(lua_State *L) {
@@ -337,6 +348,7 @@ int registerTable(lua_State *L) {
   function("LightCount", lightCount);
   function("GetSkyStateRaw", getSkyStateRaw);
   function("SetSkyLightsRaw", setSkyLightsRaw);
+  function("SetPrimaryHiddenRaw", setPrimaryHiddenRaw);
   g_lua.pushnumber(L, kVersion);
   g_lua.setfield(L, -2, "Version");
   g_lua.setfield(L, kGlobals, "sourcept");
