@@ -76,6 +76,7 @@ variants = {
     'sources': ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/engine_patches.cpp', 'src/engine_lights.cpp',
                 'src/engine_shadows.cpp', 'src/engine_nocull.cpp', 'src/engine_mirrors.cpp',
                 'src/workshop_content.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp', 'src/gmod_lua.cpp',
+                'src/character_pbr.cpp',
                 'src/gmod_turbo.cpp'],
     'def': 'shaderapidx9.def',
   },
@@ -246,6 +247,15 @@ endif
 
 # The branch's BSP replay and host fixtures target the GMod x64 installation.
 if game == 'gmod' or (game == 'all' and cpu == 'x86_64')
+lua = find_program('luajit', 'lua', required: false, native: true)
+if lua.found()
+  test('Workshop models, prop imports and PBR map recovery', lua,
+    args: ['tests/workshop_characters.lua'], workdir: meson.project_source_root())
+endif
+character_pbr_test = executable('character-pbr-test', 'tests/character_pbr.cpp', 'src/character_pbr.cpp',
+  cpp_args: cpp_args, include_directories: include_directories('src', remix_inc, 'deps/xxhash'), link_args: link_args)
+test('Character PBR map bindings and replacement keys', character_pbr_test)
+
 # What the proxy finds of the engine's code in an installation's DLLs, without
 # starting the game (after a game update: tools/gmod_build_check.cpp).
 executable('gmod-build-check', 'tools/gmod_build_check.cpp', 'src/gmod_build.cpp', 'src/pe_module.cpp',

@@ -1255,6 +1255,54 @@ Read readPackage(const std::string &item, const std::wstring &path, Package &p, 
   return why.empty() ? Read::Valid : Read::Invalid;
 }
 
+// GMod's Lua file.Open can miss a deployed packet above 255 bytes even
+// when the shorter package manifest mounts. A data-only character add-on
+// has no scripts that can depend on its folder name. Use a stable shorter
+// folder only when needed, before collision and ownership checks. All
+// member names and hashes, and the paths visible to Lua, stay unchanged.
+void shortenModelFolder(const std::wstring &game, Root &root) {
+  const auto name = fold(root.path);
+  if (!root.addon || !startsWith(name, "garrysmod/addons/mmdhl_") || std::count(name.begin(), name.end(), '/') != 2)
+    return;
+  constexpr char packets[] = "data_static/mmdhl/files/";
+  constexpr char manifests[] = "data_static/mmdhl/packages/";
+  const auto folder = below(game, root.path);
+  size_t longest = 0;
+  bool manifest = false;
+  for (const File &file : root.files) {
+    const auto key = fold(file.path);
+    if (key == "addon.json")
+      continue;
+    if (startsWith(key, packets) && endsWith(key, ".dat") &&
+        lowerHex64(key.substr(std::strlen(packets), key.size() - std::strlen(packets) - 4))) {
+      longest = std::max(longest, narrow(below(folder, file.path)).size());
+    } else if (startsWith(key, manifests) && endsWith(key, ".json") && key.size() == std::strlen(manifests) + 37 &&
+               key.substr(std::strlen(manifests), 32).find_first_not_of("0123456789abcdef") == std::string::npos) {
+      manifest = true;
+    } else {
+      return;
+    }
+  }
+  if (longest < 256 || !manifest)
+    return;
+  Sha256 sha;
+  sha.update(name.data(), name.size());
+  const auto digest = sha.hex();
+  const std::string prefix = "garrysmod/addons/";
+  // Keep at least 40 bits of the folder's digest. If even that does not
+  // fit, leave the original root and its ownership record intact.
+  const size_t fixed = longest - name.size() + prefix.size();
+  if (digest.empty() || fixed + 10 >= 256) {
+    say("%s: character packets need a shorter game folder (%zu bytes with a compact name)",
+        root.path.c_str(), fixed + 10);
+    return;
+  }
+  const auto compact = fixed + 22 < 256 ? "mmdhl_" + digest.substr(0, 16)
+                                        : digest.substr(0, std::min<size_t>(16, 255 - fixed));
+  root.path = prefix + compact;
+  say("%s: using %s for %zu-byte character paths", name.c_str(), root.path.c_str(), fixed + compact.size());
+}
+
 // ---------------------------------------------------------------- the record of what was placed
 
 struct FileRecord {
@@ -1940,8 +1988,11 @@ public:
       // that something was placed from is (Steam may be replacing it).
       if (read == Read::Valid || read == Read::NotPackage || (read == Read::Unreadable && !placedFrom))
         scans[item] = {s.size, s.time, read == Read::Valid};
-      if (read == Read::Valid)
+      if (read == Read::Valid) {
+        for (Root &root : p.roots)
+          shortenModelFolder(o_.gameRoot, root);
         continue;
+      }
       packages_.pop_back();
       if (read == Read::NotPackage)
         continue;
@@ -2777,6 +2828,21 @@ void deploy(const Options &options) {
   d.addons();
   d.enableTextures(o.setTextureReader);
   d.mods();
+}
+
+// The single-player character importer feeds one file at a time, yielding
+// between blocks. No filesystem path or native handle crosses the Lua API.
+std::string characterDigest(const char *bytes, size_t count, bool first, bool last) {
+  static std::unique_ptr<Sha256> hash;
+  if (first)
+    hash = std::make_unique<Sha256>();
+  if (!hash || !hash->ok() || !bytes || !count || count > (1u << 20))
+    return {};
+  hash->update(bytes, count);
+  if (!last)
+    return hash->ok() ? "pending" : "";
+  auto done = std::move(hash);
+  return done->hex();
 }
 
 std::vector<std::string> rtxOnlyAddons(const Options &options) {

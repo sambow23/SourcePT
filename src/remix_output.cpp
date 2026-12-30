@@ -33,6 +33,7 @@
 #include "texture_categories.h"
 #include "vb_origins.h"
 #ifdef PROXY_GAME_GMOD
+#include "character_pbr.h"
 #include "workshop_content.h"
 #endif
 #include <unordered_set>
@@ -2238,6 +2239,34 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot, boundScreenLook(), g_drawModulation);
   }
+#ifdef PROXY_GAME_GMOD
+  // A local override changes only the channels the player chose. Preserve
+  // the model's own bump map even when automatic PBR conversion is off.
+  if (auto maps = characters::lookup(engine_materials::currentName()); maps && !maps->failed) {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    refreshPartialTexture(texture);
+    if (auto t = resolveTexture(texture)) {
+      characters::SourceNormal normal;
+      if (maps->files[0].empty() && !asBound.pbr.normal.empty()) {
+        normal.texture = pbrMapsFor(*t, asBound, false).normal;
+        normal.ssbump = asBound.pbr.ssbump;
+      }
+      const uint64_t hash = characters::variantHash(*maps, t->hash, nearest, normal);
+      auto &variant = g_emissiveMaterials[hash];
+      variant.lastFrame = g_frame;
+      if (!variant.handle) {
+        variant.handle = characters::create(g_api, *maps, hash, t->hash, t->legacyHash, nearest, normal);
+        if (variant.handle) {
+          t->emissive.push_back(hash);
+          ++g_stats.pbrCreated;
+        }
+      }
+      if (variant.handle)
+        return variant.handle;
+      g_emissiveMaterials.erase(hash);
+    }
+  }
+#endif
   if (s.mode == Shading::SelfIllumMask && bsp::ambientSelfIllumination(s.mask, s.tint, s.maskScale)) {
     Shading lit = s;
     lit.mode = Shading::Lit;

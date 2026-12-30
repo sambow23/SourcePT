@@ -38,9 +38,11 @@
 #include "gmod_lua.h"
 
 #include "api_lights.h"
+#include "character_pbr.h"
 #include "diag.h"
 #include "engine_hooks.h"
 #include "game.h"
+#include "workshop_content.h"
 
 #include <remix/remix_c.h>
 #if __has_include(<remix/remix_sky_ext.h>)
@@ -261,6 +263,33 @@ int lightCount(lua_State *L) {
   return 1;
 }
 
+int characterDigest(lua_State *L) {
+  size_t n = 0;
+  const char *bytes = g_lua.tolstring(L, 1, &n);
+  try {
+    const auto result = workshop::characterDigest(bytes, n, g_lua.tonumber(L, 2) == 1, g_lua.tonumber(L, 3) == 1);
+    g_lua.pushstring(L, result.c_str());
+    return 1;
+  } catch (...) {
+    return 0;
+  }
+}
+
+// Name and content IDs only. The host builds every filename under DATA.
+int setCharacterMaps(lua_State *L) {
+  bool ok = false;
+  try {
+    const int args = g_lua.gettop(L);
+    if (args == 7 || args == 8)
+      ok = characters::set(text(L, 1), {text(L, 2), text(L, 3), text(L, 4), text(L, 5)},
+                           g_lua.tonumber(L, 6) == 1, g_lua.tonumber(L, 7) == 1,
+                           args == 8 && g_lua.tonumber(L, 8) == 1);
+  } catch (...) {
+  }
+  g_lua.pushboolean(L, ok);
+  return 1;
+}
+
 int getSkyStateRaw(lua_State *L) {
   auto fn = skyStateFn();
   if (!fn)
@@ -336,8 +365,9 @@ int registerTable(lua_State *L) {
   if (present)
     return 0;
   api_lights::clear(); // the last state's
+  characters::clear();
   clearSkyLights();
-  g_lua.createtable(L, 0, 14);
+  g_lua.createtable(L, 0, 16);
   const auto function = [&](const char *name, lua_CFunction f) {
     g_lua.pushcclosure(L, f, 0);
     g_lua.setfield(L, -2, name);
@@ -346,6 +376,8 @@ int registerTable(lua_State *L) {
   function("RemoveLightRaw", removeLightRaw);
   function("ClearLights", clearLights);
   function("LightCount", lightCount);
+  function("CharacterDigest", characterDigest);
+  function("SetCharacterMaps", setCharacterMaps);
   function("GetSkyStateRaw", getSkyStateRaw);
   function("SetSkyLightsRaw", setSkyLightsRaw);
   function("SetPrimaryHiddenRaw", setPrimaryHiddenRaw);
